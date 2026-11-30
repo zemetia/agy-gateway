@@ -1,0 +1,353 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, rm, writeFile, rename } from 'node:fs/promises';
+import path from 'node:path';
+import type { Config } from './config.js';
+import { listArtifacts, type ArtifactInfo } from './files.js';
+import type { Runner, RunResult } from './runner.js';
+
+export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+const ACTIVE: ReadonlySet<TaskStatus> = new Set(['queued', 'running']);
+
+export type InputFile = { name: string; mime: string; data: Buffer };
+
+export type TaskRecord = {
+  id: string;
+  ownerId: string;
+  status: TaskStatus;
+  mode: 'sync' | 'async';
+  model: string | null;
+  effort: string | null;
+  timeoutSec: number;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  inputs: { name: string; mime: string; size: number }[];
+  output: {
+    text: string;
+    agyStatus: string | null;
+    conversationId: string | null;
+    usage: Record<string, number> | null;
+    durationSeconds: number | null;
+  } | null;
+  error: { code: string; message: string; detail?: string } | null;
+};
+
+export type CreateTaskInput = {
+  ownerId: string;
+  prompt: string;
+  files: InputFile[];
+  model?: string;
+  effort?: string;
+  timeoutSec?: number;
+  mode: 'sync' | 'async';
+};
+
+export class QueueFullError extends Error {}
+
+type Live = { abort: AbortController; done: Promise<void>; resolveDone: () => void };
+
+const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const isTaskId = (id: string) => ID_RE.test(id);
+
+/** Environment variables that must never reach the agy child process. */
+const SECRET_ENV = /^AGY_GATEWAY_/;
+
+export class TaskManager {
+  private readonly tasks = new Map<string, TaskRecord>();
+  private readonly prompts = new Map<string, string>();
+  private readonly live = new Map<string, Live>();
+  private readonly queue: string[] = [];
+  private running = 0;
+  private cleanupTimer: NodeJS.Timeout | undefined;
+
+  constructor(
+    private readonly cfg: Config,
+    private readonly runner: Runner,
+    private readonly log: { warn: (o: object, msg: string) => void; info: (o: object, msg: string) => void } = console as never,
+  ) {}
+
+  get tasksDir() {
+    return path.join(this.cfg.workspaceDir, 'tasks');
+  }
+  get metaDir() {
+    return path.join(this.cfg.workspaceDir, 'meta');
+  }
+  taskDir(id: string) {
+    return path.join(this.tasksDir, id);
+  }
+  outDir(id: string) {
+    return path.join(this.taskDir(id), 'out');
+  }
+
+  stats() {
+    return { running: this.running, queued: this.queue.length, maxConcurrency: this.cfg.maxConcurrency };
+  }
+
+  async init(): Promise<void> {
+    await mkdir(this.tasksDir, { recursive: true });
+    await mkdir(this.metaDir, { recursive: true });
+    // Restore finished tasks from disk; tasks that were active when the gateway died are failed.
+    for (const f of await readdir(this.metaDir)) {
+      if (!f.endsWith('.json')) continue;
+      try {
+        const rec = JSON.parse(await readFile(path.join(this.metaDir, f), 'utf8')) as TaskRecord;
+        if (!isTaskId(rec.id)) continue;
+        if (ACTIVE.has(rec.status)) {
+          rec.status = 'failed';
+          rec.finishedAt = new Date().toISOString();
+          rec.error = { code: 'gateway_restarted', message: 'the gateway restarted while this task was active' };
+          await this.persist(rec);
+        }
+        this.tasks.set(rec.id, rec);
+      } catch {
+        // Ignore unreadable metadata; TTL cleanup removes it eventually.
+      }
+    }
+  }
+
+  startCleanup(): void {
+    this.cleanupTimer = setInterval(() => void this.cleanup(), this.cfg.cleanupIntervalMs);
+    this.cleanupTimer.unref();
+  }
+
+  async close(): Promise<void> {
+    if (this.cleanupTimer) clearInterval(this.cleanupTimer);
+    this.queue.length = 0;
+    const pending = [...this.live.values()];
+    for (const l of pending) l.abort.abort();
+    await Promise.all(pending.map((l) => l.done));
+  }
+
+  async create(input: CreateTaskInput): Promise<TaskRecord> {
+    if (this.queue.length >= this.cfg.maxQueue && this.running >= this.cfg.maxConcurrency) {
+      throw new QueueFullError('task queue is full');
+    }
+    const id = randomUUID();
+    const dir = this.taskDir(id);
+    await mkdir(path.join(dir, 'in'), { recursive: true });
+    await mkdir(path.join(dir, 'out'), { recursive: true });
+    for (const f of input.files) {
+      await writeFile(path.join(dir, 'in', f.name), f.data, { flag: 'wx' });
+    }
+    const rec: TaskRecord = {
+      id,
+      ownerId: input.ownerId,
+      status: 'queued',
+      mode: input.mode,
+      model: input.model ?? this.cfg.defaultModel ?? null,
+      effort: input.effort ?? null,
+      timeoutSec: Math.min(input.timeoutSec ?? this.cfg.defaultTimeoutSec, this.cfg.maxTimeoutSec),
+      createdAt: new Date().toISOString(),
+      startedAt: null,
+      finishedAt: null,
+      inputs: input.files.map((f) => ({ name: f.name, mime: f.mime, size: f.data.length })),
+      output: null,
+      error: null,
+    };
+    this.tasks.set(id, rec);
+    this.prompts.set(id, input.prompt);
+    let resolveDone!: () => void;
+    const done = new Promise<void>((r) => (resolveDone = r));
+    this.live.set(id, { abort: new AbortController(), done, resolveDone });
+    await this.persist(rec);
+    this.queue.push(id);
+    this.pump();
+    return rec;
+  }
+
+  /** Returns the task only if it belongs to `ownerId` (other owners get "not found"). */
+  get(id: string, ownerId: string): TaskRecord | undefined {
+    const rec = this.tasks.get(id);
+    return rec && rec.ownerId === ownerId ? rec : undefined;
+  }
+
+  async wait(id: string): Promise<void> {
+    await this.live.get(id)?.done;
+  }
+
+  async artifacts(id: string): Promise<ArtifactInfo[]> {
+    return listArtifacts(this.outDir(id));
+  }
+
+  /** Cancels an active task and waits until its process tree is gone. Returns true if it was active. */
+  async cancel(id: string): Promise<boolean> {
+    const rec = this.tasks.get(id);
+    const l = this.live.get(id);
+    if (!rec || !l || !ACTIVE.has(rec.status)) return false;
+    const qi = this.queue.indexOf(id);
+    if (qi >= 0) {
+      this.queue.splice(qi, 1);
+      await this.finish(rec, 'cancelled', null, { code: 'cancelled', message: 'cancelled by client' });
+      return true;
+    }
+    l.abort.abort();
+    await l.done;
+    return true;
+  }
+
+  async remove(id: string): Promise<void> {
+    await this.cancel(id);
+    this.tasks.delete(id);
+    this.prompts.delete(id);
+    await rm(this.taskDir(id), { recursive: true, force: true });
+    await rm(path.join(this.metaDir, `${id}.json`), { force: true });
+  }
+
+  /** Deletes finished tasks older than the TTL (by finish time, or creation time as fallback). */
+  async cleanup(now = Date.now()): Promise<number> {
+    let removed = 0;
+    for (const rec of [...this.tasks.values()]) {
+      if (ACTIVE.has(rec.status)) continue;
+      const t = Date.parse(rec.finishedAt ?? rec.createdAt);
+      if (now - t >= this.cfg.taskTtlMs) {
+        await this.remove(rec.id);
+        removed++;
+      }
+    }
+    // Orphan workspaces without a record (e.g. a crash mid-create).
+    try {
+      for (const d of await readdir(this.tasksDir)) {
+        if (!this.tasks.has(d) && isTaskId(d)) {
+          await rm(this.taskDir(d), { recursive: true, force: true });
+          removed++;
+        }
+      }
+    } catch {
+      // tasks dir missing: nothing to do
+    }
+    if (removed > 0) this.log.info({ removed }, 'ttl cleanup');
+    return removed;
+  }
+
+  private pump(): void {
+    while (this.running < this.cfg.maxConcurrency && this.queue.length > 0) {
+      const id = this.queue.shift()!;
+      this.running++;
+      void this.execute(id).finally(() => {
+        this.running--;
+        this.pump();
+      });
+    }
+  }
+
+  private async execute(id: string): Promise<void> {
+    const rec = this.tasks.get(id)!;
+    const l = this.live.get(id)!;
+    const prompt = this.prompts.get(id) ?? '';
+    rec.status = 'running';
+    rec.startedAt = new Date().toISOString();
+    await this.persist(rec);
+
+    let result: RunResult;
+    try {
+      result = await this.runner({
+        args: this.buildArgs(rec, prompt),
+        cwd: this.taskDir(id),
+        env: childEnv(),
+        timeoutMs: rec.timeoutSec * 1000,
+        signal: l.abort.signal,
+      });
+    } catch (err) {
+      await this.finish(rec, 'failed', null, { code: 'runner_error', message: (err as Error).message });
+      return;
+    }
+    const parsed = parseAgyJson(result.stdout);
+    const output = parsed
+      ? {
+          text: typeof parsed.response === 'string' ? parsed.response : '',
+          agyStatus: typeof parsed.status === 'string' ? parsed.status : null,
+          conversationId: typeof parsed.conversation_id === 'string' ? parsed.conversation_id : null,
+          usage: isRecord(parsed.usage) ? (parsed.usage as Record<string, number>) : null,
+          durationSeconds: typeof parsed.duration_seconds === 'number' ? parsed.duration_seconds : null,
+        }
+      : { text: result.stdout.trim(), agyStatus: null, conversationId: null, usage: null, durationSeconds: null };
+
+    const detail = tail(result.stderr);
+    if (result.cancelled) {
+      await this.finish(rec, 'cancelled', output, { code: 'cancelled', message: 'cancelled by client' });
+    } else if (result.timedOut) {
+      await this.finish(rec, 'failed', output, { code: 'timeout', message: `agy exceeded the ${rec.timeoutSec}s timeout and was killed` });
+    } else if (result.exitCode !== 0 || (output.agyStatus && output.agyStatus !== 'SUCCESS')) {
+      const agyError = parsed && typeof parsed.error === 'string' ? parsed.error : undefined;
+      await this.finish(rec, 'failed', output, {
+        code: 'agy_failed',
+        message: agyError || `agy exited with code ${result.exitCode ?? result.signal}`,
+        ...(detail ? { detail } : {}),
+      });
+    } else {
+      await this.finish(rec, 'succeeded', output, null);
+    }
+  }
+
+  private buildArgs(rec: TaskRecord, prompt: string): string[] {
+    const args = ['-p', composePrompt(prompt, rec.inputs), '--output-format', 'json', '--disable-slash-commands'];
+    if (rec.model) args.push('--model', rec.model);
+    if (rec.effort) args.push('--effort', rec.effort);
+    if (this.cfg.skipPermissions) args.push('--dangerously-skip-permissions');
+    return args;
+  }
+
+  private async finish(rec: TaskRecord, status: TaskStatus, output: TaskRecord['output'], error: TaskRecord['error']) {
+    rec.status = status;
+    rec.output = output;
+    rec.error = error;
+    rec.finishedAt = new Date().toISOString();
+    this.prompts.delete(rec.id);
+    await this.persist(rec).catch((err) => this.log.warn({ taskId: rec.id, err: (err as Error).message }, 'persist failed'));
+    const l = this.live.get(rec.id);
+    this.live.delete(rec.id);
+    l?.resolveDone();
+  }
+
+  private async persist(rec: TaskRecord): Promise<void> {
+    const file = path.join(this.metaDir, `${rec.id}.json`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    await writeFile(tmp, JSON.stringify(rec));
+    await rename(tmp, file);
+  }
+}
+
+/** Wraps the client's prompt with instructions about the task workspace layout. */
+export function composePrompt(prompt: string, inputs: { name: string }[]): string {
+  const lines = [
+    prompt.trim(),
+    '',
+    '---',
+    'Workspace rules (from the gateway):',
+    '- Your working directory is this task\'s private workspace.',
+  ];
+  if (inputs.length > 0) {
+    lines.push(`- Input files are in ./in/: ${inputs.map((f) => `in/${f.name}`).join(', ')}. Treat them as read-only.`);
+  }
+  lines.push('- Write every output file (images, documents, data) into ./out/. Files elsewhere are not returned.');
+  lines.push('- Reply with a short text answer; mention the names of any files you wrote to ./out/.');
+  return lines.join('\n');
+}
+
+export function parseAgyJson(stdout: string): Record<string, unknown> | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  const candidates = [trimmed, ...trimmed.split('\n').reverse()];
+  for (const c of candidates) {
+    try {
+      const v = JSON.parse(c.trim());
+      if (isRecord(v) && ('response' in v || 'status' in v)) return v;
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+function tail(s: string, n = 2000): string {
+  const t = s.trim();
+  return t.length > n ? `…${t.slice(-n)}` : t;
+}
+
+function childEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) if (!SECRET_ENV.test(k)) env[k] = v;
+  return env;
+}
