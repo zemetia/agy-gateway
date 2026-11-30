@@ -138,7 +138,11 @@ export class TaskManager {
 
   async close(): Promise<void> {
     if (this.cleanupTimer) clearInterval(this.cleanupTimer);
-    this.queue.length = 0;
+    const queued = this.queue.splice(0);
+    for (const id of queued) {
+      const rec = this.tasks.get(id);
+      if (rec) await this.finish(rec, 'cancelled', null, { code: 'shutdown', message: 'the gateway shut down before the task started' });
+    }
     const pending = [...this.live.values()];
     for (const l of pending) l.abort.abort();
     await Promise.all(pending.map((l) => l.done));

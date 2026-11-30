@@ -57,7 +57,6 @@ export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<Fasti
         : { level: cfg.logLevel, redact: { paths: ['req.headers.authorization', 'req.headers.cookie'], censor: '[redacted]' } },
     bodyLimit: Math.ceil(cfg.maxRequestBytes * 1.37) + cfg.maxPromptChars * 4 + 64 * 1024,
     trustProxy: false,
-    disableRequestLogging: false,
   });
 
   const auth = new TokenAuth(cfg.tokens);
