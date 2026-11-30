@@ -1,0 +1,16 @@
+#!/bin/sh
+# Delete a gateway account and its agy sign-in state: remove-account <account-id> --yes
+set -eu
+
+ACCOUNTS_DIR="${ACCOUNTS_DIR:-/data/accounts}"
+id="${1:-}"
+if ! printf '%s' "$id" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$'; then
+  echo "usage: remove-account <account-id> --yes" >&2
+  exit 2
+fi
+if [ "${2:-}" != "--yes" ]; then
+  echo "This deletes $ACCOUNTS_DIR/$id (agy tokens included). Re-run with --yes to confirm." >&2
+  exit 2
+fi
+rm -rf -- "${ACCOUNTS_DIR:?}/$id"
+echo "Removed account '$id'. Refresh the gateway: GET /v1/accounts?refresh=1"

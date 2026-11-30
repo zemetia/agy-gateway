@@ -1,0 +1,76 @@
+#!/bin/sh
+# One-time Google sign-in for a gateway account, run interactively inside the container:
+#
+#   docker exec -it <container> add-account <account-id> [email] [label]
+#
+# Creates $ACCOUNTS_DIR/<id>/ (the account's HOME on the accounts volume), records the optional
+# email/label in account.json (agy does not expose the signed-in email non-interactively), marks
+# the task workspace as trusted for agy, then starts agy interactively so you can sign in.
+set -eu
+
+ACCOUNTS_DIR="${ACCOUNTS_DIR:-/data/accounts}"
+WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace}"
+id="${1:-}"
+email="${2:-}"
+label="${3:-}"
+
+if [ -z "$id" ] || [ "$id" = "-h" ] || [ "$id" = "--help" ]; then
+  echo "usage: add-account <account-id> [email] [label]" >&2
+  echo "example: add-account main you@gmail.com \"Main account\"" >&2
+  exit 2
+fi
+if ! printf '%s' "$id" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$'; then
+  echo "invalid account id '$id' (use a-z, 0-9, '-', '_'; max 32 chars)" >&2
+  exit 2
+fi
+
+home="$ACCOUNTS_DIR/$id"
+umask 077
+mkdir -p "$home/.gemini/antigravity-cli"
+
+# account.json: id metadata only (no secrets). Keeps an existing email if none is given.
+node - "$home/account.json" "$email" "$label" <<'JS'
+const fs = require('node:fs');
+const [file, email, label] = process.argv.slice(2);
+let meta = {};
+try { meta = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+if (email) meta.email = email;
+if (label) meta.label = label;
+meta.addedAt ??= new Date().toISOString();
+fs.writeFileSync(file, JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 });
+JS
+
+# Trust the task workspace so headless runs there are not blocked by the workspace-trust prompt.
+node - "$home/.gemini/antigravity-cli/settings.json" "$WORKSPACE_DIR/tasks" <<'JS'
+const fs = require('node:fs');
+const [file, dir] = process.argv.slice(2);
+let s = {};
+try { s = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+const t = Array.isArray(s.trustedWorkspaces) ? s.trustedWorkspaces : [];
+if (!t.includes(dir)) s.trustedWorkspaces = [...t, dir];
+fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n', { mode: 0o600 });
+JS
+
+if agy-as "$id" models >/dev/null 2>&1; then
+  echo "Account '$id' is already signed in."
+else
+  cat <<EOF
+
+=== Sign in agy for account '$id' ===
+agy will start interactively now. There is no browser in the container, so agy shows a
+sign-in URL: open it on your own computer, sign in with the Google account${email:+ ($email)},
+then paste the code back here. Finish the first-run questions, then quit agy (/exit or Ctrl+C).
+
+EOF
+  agy-as "$id" || true
+fi
+
+echo
+if agy-as "$id" models >/dev/null 2>&1; then
+  echo "OK: account '$id' is signed in. The gateway picks it up on its next refresh"
+  echo "(AGY_HEALTH_CHECK_INTERVAL_SEC) or immediately via GET /v1/accounts?refresh=1."
+else
+  echo "WARNING: account '$id' still does not look signed in ('agy models' failed)." >&2
+  echo "Run 'add-account $id' again, or inspect with: agy-as $id models" >&2
+  exit 1
+fi

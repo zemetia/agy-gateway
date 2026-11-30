@@ -1,0 +1,59 @@
+# agy-gateway for Dokploy (Docker Compose service).
+# - NO published ports: the API is reachable only from containers on the shared private network.
+# - Named volumes keep agy sign-in state (per account) and task workspaces across redeploys.
+services:
+  agy-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agy-gateway:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    expose:
+      - "8080"
+    volumes:
+      - agy-accounts:/data/accounts
+      - agy-workspace:/workspace
+    networks:
+      default: {}
+      agy-internal:
+        aliases:
+          - agy-gateway
+    # Hardening: nothing here needs extra privileges.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    init: false # tini is already PID 1 in the image
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Docker-secret alternative to AGY_GATEWAY_TOKENS in .env:
+    #   1) put the tokens (comma/newline separated) in ./secrets/agy_gateway_tokens
+    #   2) uncomment both "secrets" blocks and set AGY_GATEWAY_TOKENS_FILE in .env:
+    #      AGY_GATEWAY_TOKENS_FILE=/run/secrets/agy_gateway_tokens
+    # secrets:
+    #   - agy_gateway_tokens
+
+# secrets:
+#   agy_gateway_tokens:
+#     file: ./secrets/agy_gateway_tokens
+
+volumes:
+  agy-accounts:
+  agy-workspace:
+
+networks:
+  # "default" (created by compose) gives agy outbound internet access to Google's APIs.
+  default: {}
+  # Shared private network for callers (zemetiash, the WhatsApp bot, ...). Create it once on the
+  # server:  docker network create agy-internal
+  # Or set AGY_NETWORK=dokploy-network in .env to use Dokploy's own network instead.
+  agy-internal:
+    external: true
+    name: ${AGY_NETWORK:-agy-internal}

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Run agy as one gateway account: agy-as <account-id> [agy args...]
+# Example: agy-as main models
+# Each account's HOME is $ACCOUNTS_DIR/<id>, which isolates agy's ~/.gemini state and its
+# file-based token store from other accounts.
+set -eu
+
+ACCOUNTS_DIR="${ACCOUNTS_DIR:-/data/accounts}"
+id="${1:-}"
+if [ -z "$id" ] || [ "$id" = "-h" ] || [ "$id" = "--help" ]; then
+  echo "usage: agy-as <account-id> [agy args...]" >&2
+  exit 2
+fi
+if ! printf '%s' "$id" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$'; then
+  echo "invalid account id '$id' (use a-z, 0-9, '-', '_'; max 32 chars)" >&2
+  exit 2
+fi
+shift
+
+home="$ACCOUNTS_DIR/$id"
+if [ ! -d "$home" ]; then
+  echo "account '$id' does not exist (create it with: add-account $id)" >&2
+  exit 1
+fi
+
+export HOME="$home"
+export USERPROFILE="$home"
+export XDG_CONFIG_HOME="$home/.config"
+export XDG_CACHE_HOME="$home/.cache"
+export XDG_DATA_HOME="$home/.local/share"
+export XDG_STATE_HOME="$home/.local/state"
+export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true
+# Never hand gateway secrets to agy.
+unset AGY_GATEWAY_TOKENS AGY_GATEWAY_TOKENS_FILE
+
+cd "$home"
+exec "${AGY_BIN:-agy}" "$@"

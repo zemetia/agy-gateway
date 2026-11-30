@@ -93,7 +93,7 @@ export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<Fasti
   });
 
   // ---- public ----
-  app.get('/health', async () => {
+  app.get('/health', { logLevel: 'warn' }, async () => {
     const list = accounts.list();
     return {
       status: 'ok',
