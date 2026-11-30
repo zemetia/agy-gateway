@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
+import { AccountError, type AccountRegistry } from './accounts.js';
 import type { Config } from './config.js';
 import { listArtifacts, type ArtifactInfo } from './files.js';
 import type { Runner, RunResult } from './runner.js';
@@ -15,6 +16,9 @@ export type TaskRecord = {
   ownerId: string;
   status: TaskStatus;
   mode: 'sync' | 'async';
+  /** agy account the task runs as; null while an unpinned (round-robin) task waits in the queue. */
+  account: string | null;
+  accountPinned: boolean;
   model: string | null;
   effort: string | null;
   timeoutSec: number;
@@ -40,6 +44,8 @@ export type CreateTaskInput = {
   effort?: string;
   timeoutSec?: number;
   mode: 'sync' | 'async';
+  /** Account id or email. Omitted: DEFAULT_ACCOUNT or round-robin, per ACCOUNT_SELECTION. */
+  account?: string;
 };
 
 export class QueueFullError extends Error {}
@@ -49,8 +55,6 @@ type Live = { abort: AbortController; done: Promise<void>; resolveDone: () => vo
 const ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const isTaskId = (id: string) => ID_RE.test(id);
 
-/** Environment variables that must never reach the agy child process. */
-const SECRET_ENV = /^AGY_GATEWAY_/;
 
 export class TaskManager {
   private readonly tasks = new Map<string, TaskRecord>();
@@ -58,11 +62,14 @@ export class TaskManager {
   private readonly live = new Map<string, Live>();
   private readonly queue: string[] = [];
   private running = 0;
+  private readonly runningPer = new Map<string, number>();
+  private rrCursor = '';
   private cleanupTimer: NodeJS.Timeout | undefined;
 
   constructor(
     private readonly cfg: Config,
     private readonly runner: Runner,
+    private readonly accounts: AccountRegistry,
     private readonly log: { warn: (o: object, msg: string) => void; info: (o: object, msg: string) => void } = console as never,
   ) {}
 
@@ -80,7 +87,26 @@ export class TaskManager {
   }
 
   stats() {
-    return { running: this.running, queued: this.queue.length, maxConcurrency: this.cfg.maxConcurrency };
+    return { running: this.running, queued: this.queue.length, maxConcurrency: this.cfg.maxConcurrency, maxConcurrencyPerAccount: this.cfg.maxConcurrencyPerAccount };
+  }
+
+  /** Running and queued (pinned) task counts per account. */
+  accountLoad(id: string): { running: number; queued: number } {
+    let queued = 0;
+    for (const t of this.queue) if (this.tasks.get(t)?.account === id) queued++;
+    return { running: this.runningPer.get(id) ?? 0, queued };
+  }
+
+  /** Resolves which account a new task is pinned to (null = any, chosen at dispatch). */
+  private resolveAccount(ref: string | undefined): { account: string | null; pinned: boolean } {
+    if (ref) return { account: this.accounts.require(ref).id, pinned: true };
+    if (this.cfg.accountSelection === 'default') {
+      return { account: this.accounts.require(this.cfg.defaultAccount!).id, pinned: true };
+    }
+    if (this.accounts.usable().length === 0) {
+      throw new AccountError('no signed-in agy account is available (run add-account in the container)', 503, 'no_account_available');
+    }
+    return { account: null, pinned: false };
   }
 
   async init(): Promise<void> {
@@ -122,6 +148,7 @@ export class TaskManager {
     if (this.queue.length >= this.cfg.maxQueue && this.running >= this.cfg.maxConcurrency) {
       throw new QueueFullError('task queue is full');
     }
+    const { account, pinned } = this.resolveAccount(input.account);
     const id = randomUUID();
     const dir = this.taskDir(id);
     await mkdir(path.join(dir, 'in'), { recursive: true });
@@ -134,6 +161,8 @@ export class TaskManager {
       ownerId: input.ownerId,
       status: 'queued',
       mode: input.mode,
+      account,
+      accountPinned: pinned,
       model: input.model ?? this.cfg.defaultModel ?? null,
       effort: input.effort ?? null,
       timeoutSec: Math.min(input.timeoutSec ?? this.cfg.defaultTimeoutSec, this.cfg.maxTimeoutSec),
@@ -219,18 +248,68 @@ export class TaskManager {
     return removed;
   }
 
+  /**
+   * Starts queued tasks while there is global capacity. A task only starts when its account has a
+   * free slot; tasks behind a busy account are skipped (no head-of-line blocking). Unpinned tasks
+   * take the next signed-in account with capacity, round-robin.
+   */
   private pump(): void {
-    while (this.running < this.cfg.maxConcurrency && this.queue.length > 0) {
-      const id = this.queue.shift()!;
+    for (let i = 0; i < this.queue.length && this.running < this.cfg.maxConcurrency; ) {
+      const id = this.queue[i]!;
+      const rec = this.tasks.get(id)!;
+      let account: string | null;
+      if (rec.accountPinned) {
+        const acc = rec.account ? this.accounts.get(rec.account) : undefined;
+        if (!acc || acc.loggedIn === false) {
+          this.queue.splice(i, 1);
+          void this.finish(rec, 'failed', null, { code: 'account_logged_out', message: `account "${rec.account}" is no longer available` });
+          continue;
+        }
+        account = this.hasCapacity(acc.id) ? acc.id : null;
+      } else {
+        if (this.accounts.usable().length === 0) {
+          this.queue.splice(i, 1);
+          void this.finish(rec, 'failed', null, { code: 'no_account_available', message: 'no signed-in agy account is available' });
+          continue;
+        }
+        account = this.pickRoundRobin();
+      }
+      if (!account) {
+        i++;
+        continue;
+      }
+      this.queue.splice(i, 1);
+      rec.account = account;
       this.running++;
-      void this.execute(id).finally(() => {
+      this.runningPer.set(account, (this.runningPer.get(account) ?? 0) + 1);
+      this.accounts.markUsed(account);
+      void this.execute(id, account).finally(() => {
         this.running--;
+        this.runningPer.set(account, (this.runningPer.get(account) ?? 1) - 1);
         this.pump();
       });
     }
   }
 
-  private async execute(id: string): Promise<void> {
+  private hasCapacity(account: string): boolean {
+    return (this.runningPer.get(account) ?? 0) < this.cfg.maxConcurrencyPerAccount;
+  }
+
+  private pickRoundRobin(): string | null {
+    const ids = this.accounts.usable().map((a) => a.id);
+    if (ids.length === 0) return null;
+    const start = Math.max(0, ids.findIndex((x) => x > this.rrCursor));
+    for (let k = 0; k < ids.length; k++) {
+      const id = ids[(start + k) % ids.length]!;
+      if (this.hasCapacity(id)) {
+        this.rrCursor = id;
+        return id;
+      }
+    }
+    return null;
+  }
+
+  private async execute(id: string, account: string): Promise<void> {
     const rec = this.tasks.get(id)!;
     const l = this.live.get(id)!;
     const prompt = this.prompts.get(id) ?? '';
@@ -243,7 +322,7 @@ export class TaskManager {
       result = await this.runner({
         args: this.buildArgs(rec, prompt),
         cwd: this.taskDir(id),
-        env: childEnv(),
+        env: this.accounts.envFor(account),
         timeoutMs: rec.timeoutSec * 1000,
         signal: l.abort.signal,
       });
@@ -263,6 +342,10 @@ export class TaskManager {
       : { text: result.stdout.trim(), agyStatus: null, conversationId: null, usage: null, durationSeconds: null };
 
     const detail = tail(result.stderr);
+    if (!result.cancelled && !result.timedOut && result.exitCode !== 0 && SIGN_IN_RE.test(`${result.stderr}
+${output.text}`)) {
+      this.accounts.markLoggedOut(account);
+    }
     if (result.cancelled) {
       await this.finish(rec, 'cancelled', output, { code: 'cancelled', message: 'cancelled by client' });
     } else if (result.timedOut) {
@@ -339,6 +422,9 @@ export function parseAgyJson(stdout: string): Record<string, unknown> | null {
   return null;
 }
 
+/** agy's message when an account has no valid session (seen from `agy models` when signed out). */
+const SIGN_IN_RE = /please sign in|not signed in|sign in to/i;
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 function tail(s: string, n = 2000): string {
@@ -346,8 +432,3 @@ function tail(s: string, n = 2000): string {
   return t.length > n ? `…${t.slice(-n)}` : t;
 }
 
-function childEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(process.env)) if (!SECRET_ENV.test(k)) env[k] = v;
-  return env;
-}

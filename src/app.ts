@@ -3,10 +3,10 @@ import { readFile } from 'node:fs/promises';
 import multipart from '@fastify/multipart';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { AccountError, type AccountRegistry } from './accounts.js';
 import { RateLimiter, TokenAuth } from './auth.js';
 import type { Config } from './config.js';
 import { FileRejected, resolveInside, sanitizeFilename, uniqueName, validateInputFile, type ArtifactInfo } from './files.js';
-import type { AgyHealth } from './health.js';
 import { isTaskId, QueueFullError, TaskManager, type InputFile, type TaskRecord } from './tasks.js';
 
 declare module 'fastify' {
@@ -15,7 +15,7 @@ declare module 'fastify' {
   }
 }
 
-export type AppDeps = { cfg: Config; tasks: TaskManager; health?: AgyHealth };
+export type AppDeps = { cfg: Config; tasks: TaskManager; accounts: AccountRegistry };
 
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 const boolish = z.preprocess((v) => (typeof v === 'string' ? ['1', 'true', 'yes', 'on'].includes(v.toLowerCase()) : v), z.boolean());
@@ -29,6 +29,7 @@ function taskSchema(cfg: Config) {
       effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
       timeoutSec: z.coerce.number().int().min(5).max(cfg.maxTimeoutSec).optional(),
       mode: z.enum(['sync', 'async']).default('async'),
+      account: z.string().trim().min(1).max(200).optional(),
       inlineArtifacts: boolish.default(false),
       files: z
         .array(
@@ -48,7 +49,7 @@ class BadRequest extends Error {}
 
 type RawUpload = { name: string; mime: string | undefined; data: Buffer };
 
-export async function buildApp({ cfg, tasks, health }: AppDeps): Promise<FastifyInstance> {
+export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<FastifyInstance> {
   const app = Fastify({
     logger:
       cfg.logLevel === 'silent'
@@ -80,6 +81,7 @@ export async function buildApp({ cfg, tasks, health }: AppDeps): Promise<Fastify
     if (err instanceof z.ZodError) {
       return reply.code(400).send({ error: 'invalid_request', issues: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })) });
     }
+    if (err instanceof AccountError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
     if (err instanceof BadRequest) return reply.code(400).send({ error: 'invalid_request', message: err.message });
     if (err instanceof FileRejected) return reply.code(err.statusCode).send({ error: 'file_rejected', message: err.message });
     if (err instanceof QueueFullError) return reply.code(503).header('retry-after', '30').send({ error: 'queue_full', message: err.message });
@@ -92,11 +94,15 @@ export async function buildApp({ cfg, tasks, health }: AppDeps): Promise<Fastify
   });
 
   // ---- public ----
-  app.get('/health', async () => ({
-    status: 'ok',
-    agy: health?.get() ?? null,
-    queue: tasks.stats(),
-  }));
+  app.get('/health', async () => {
+    const list = accounts.list();
+    return {
+      status: 'ok',
+      agy: accounts.agyInfo(),
+      accounts: { total: list.length, loggedIn: list.filter((a) => a.loggedIn === true).length },
+      queue: tasks.stats(),
+    };
+  });
 
   // ---- authenticated ----
   app.register(async (v1) => {
@@ -123,6 +129,7 @@ export async function buildApp({ cfg, tasks, health }: AppDeps): Promise<Fastify
         effort: body.effort,
         timeoutSec: body.timeoutSec,
         mode: body.mode,
+        account: body.account,
       });
       req.log.info({ taskId: rec.id, owner: req.ownerId, files: files.length, mode: rec.mode }, 'task created');
 
@@ -131,6 +138,25 @@ export async function buildApp({ cfg, tasks, health }: AppDeps): Promise<Fastify
         return reply.code(200).send(await view(tasks, rec, body.inlineArtifacts, cfg));
       }
       return reply.code(202).header('location', `/v1/tasks/${rec.id}`).send(await view(tasks, rec, false, cfg));
+    });
+
+    v1.get<{ Querystring: { refresh?: string } }>('/accounts', async (req) => {
+      const refresh = boolish.safeParse(req.query.refresh ?? false);
+      if (refresh.success && refresh.data) await accounts.refresh();
+      // Explicit field list: never spread account objects into responses.
+      return {
+        selection: cfg.accountSelection,
+        defaultAccount: cfg.defaultAccount ?? null,
+        accounts: accounts.list().map((a) => ({
+          id: a.id,
+          email: a.email,
+          label: a.label,
+          loggedIn: a.loggedIn,
+          checkedAt: a.checkedAt,
+          lastUsedAt: a.lastUsedAt,
+          ...tasks.accountLoad(a.id),
+        })),
+      };
     });
 
     v1.get<{ Params: { id: string }; Querystring: { inline?: string } }>('/tasks/:id', async (req, reply) => {

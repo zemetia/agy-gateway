@@ -19,6 +19,12 @@ const EnvSchema = z.object({
   AGY_SKIP_PERMISSIONS: bool.default(false),
   AGY_HEALTH_CHECK: bool.default(true),
   AGY_HEALTH_CHECK_INTERVAL_SEC: int(300, 10),
+  AGY_FORCE_FILE_TOKEN_STORAGE: bool.default(true),
+
+  ACCOUNTS_DIR: z.string().default('/data/accounts'),
+  DEFAULT_ACCOUNT: z.string().default(''),
+  ACCOUNT_SELECTION: z.enum(['default', 'round-robin']).default('round-robin'),
+  MAX_CONCURRENCY_PER_ACCOUNT: int(1, 1),
 
   WORKSPACE_DIR: z.string().default('/workspace'),
   MAX_CONCURRENCY: int(2, 1),
@@ -51,6 +57,11 @@ export type Config = {
   skipPermissions: boolean;
   healthCheck: boolean;
   healthCheckIntervalMs: number;
+  forceFileTokenStorage: boolean;
+  accountsDir: string;
+  defaultAccount: string | undefined;
+  accountSelection: 'default' | 'round-robin';
+  maxConcurrencyPerAccount: number;
   workspaceDir: string;
   maxConcurrency: number;
   maxQueue: number;
@@ -104,6 +115,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (tier && model) tierModels[tier] = model;
   }
 
+  if (e.ACCOUNT_SELECTION === 'default' && !e.DEFAULT_ACCOUNT) {
+    throw new Error('ACCOUNT_SELECTION=default requires DEFAULT_ACCOUNT');
+  }
+
   return {
     host: e.HOST,
     port: e.PORT,
@@ -116,6 +131,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     skipPermissions: e.AGY_SKIP_PERMISSIONS,
     healthCheck: e.AGY_HEALTH_CHECK,
     healthCheckIntervalMs: e.AGY_HEALTH_CHECK_INTERVAL_SEC * 1000,
+    forceFileTokenStorage: e.AGY_FORCE_FILE_TOKEN_STORAGE,
+    accountsDir: e.ACCOUNTS_DIR,
+    defaultAccount: e.DEFAULT_ACCOUNT || undefined,
+    accountSelection: e.ACCOUNT_SELECTION,
+    maxConcurrencyPerAccount: e.MAX_CONCURRENCY_PER_ACCOUNT,
     workspaceDir: e.WORKSPACE_DIR,
     maxConcurrency: e.MAX_CONCURRENCY,
     maxQueue: e.MAX_QUEUE,
