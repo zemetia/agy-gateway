@@ -130,8 +130,8 @@ export class Redactor {
   }
 
   /** Redacts every string (and key) of a JSON-like value. */
-  deep<T>(value: T, opts: { keepEmails?: boolean } = {}): T {
-    const str = (s: string) => (opts.keepEmails ? this.redactKeepEmails(s) : this.redact(s));
+  deep<T>(value: T, opts: { keepEmails?: boolean; safe?: (s: string) => boolean } = {}): T {
+    const str = (s: string) => (opts.safe?.(s) ? s : opts.keepEmails ? this.redactKeepEmails(s) : this.redact(s));
     const walk = (v: unknown, key: string, depth: number): unknown => {
       if (typeof v === 'string') return v !== '' && SENSITIVE_NAME.test(key) ? MASK : str(v);
       if (depth > 20) return MASK;

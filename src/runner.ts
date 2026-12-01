@@ -1,4 +1,6 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { killTree, reapTagged, RUN_ENV } from './proc.js';
 
 export type RunRequest = {
   args: string[];
@@ -30,9 +32,10 @@ const MAX_CAPTURE = 4 * 1024 * 1024;
 export function spawnRunner(command: string, prefixArgs: string[] = [], killGraceMs = 5000): Runner {
   return (req) =>
     new Promise<RunResult>((resolve) => {
+      const runId = randomUUID();
       const child = spawn(command, [...prefixArgs, ...req.args], {
         cwd: req.cwd,
-        env: req.env,
+        env: { ...req.env, [RUN_ENV]: runId },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
@@ -53,8 +56,8 @@ export function spawnRunner(command: string, prefixArgs: string[] = [], killGrac
       });
 
       const stop = () => {
-        killTree(child, 'SIGTERM');
-        killTimer = setTimeout(() => killTree(child, 'SIGKILL'), killGraceMs);
+        killTree(child, 'SIGTERM', runId);
+        killTimer = setTimeout(() => killTree(child, 'SIGKILL', runId), killGraceMs);
         killTimer.unref();
       };
 
@@ -75,6 +78,7 @@ export function spawnRunner(command: string, prefixArgs: string[] = [], killGrac
         settled = true;
         clearTimeout(timer);
         req.signal.removeEventListener('abort', onAbort);
+        reapTagged(runId);
         if (killTimer) clearTimeout(killTimer);
         if (err) stderr += `\n[gateway] failed to start agy: ${err.message}`;
         resolve({ exitCode, signal, stdout, stderr, timedOut, cancelled });
@@ -84,21 +88,8 @@ export function spawnRunner(command: string, prefixArgs: string[] = [], killGrac
       // Once the leader exits, reap anything it left behind in its process group (orphans could
       // otherwise hold the stdio pipes open forever and keep running outside our limits).
       child.on('exit', () => {
-        if (process.platform !== 'win32') killTree(child, 'SIGKILL');
+        if (process.platform !== 'win32') killTree(child, 'SIGKILL', runId);
       });
       child.on('close', (code, sig) => finish(code, sig));
     });
-}
-
-export function killTree(child: ChildProcess, sig: NodeJS.Signals): void {
-  if (child.pid === undefined) return;
-  try {
-    if (process.platform === 'win32') {
-      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    } else {
-      process.kill(-child.pid, sig);
-    }
-  } catch {
-    // Already gone.
-  }
 }

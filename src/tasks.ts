@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { AccountError, type AccountRegistry } from './accounts.js';
-import type { Config } from './config.js';
-import { listArtifacts, type ArtifactInfo } from './files.js';
+import { createRedactor, type Config } from './config.js';
+import { listPublic, type PublicArtifact } from './artifacts.js';
+import type { Redactor } from './redact.js';
 import type { Runner, RunResult } from './runner.js';
+import { Slots } from './slots.js';
 
 export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 const ACTIVE: ReadonlySet<TaskStatus> = new Set(['queued', 'running']);
@@ -61,17 +63,26 @@ export class TaskManager {
   private readonly prompts = new Map<string, string>();
   private readonly live = new Map<string, Live>();
   private readonly queue: string[] = [];
-  private running = 0;
-  private readonly runningPer = new Map<string, number>();
   private rrCursor = '';
   private cleanupTimer: NodeJS.Timeout | undefined;
+  readonly slots: Slots;
+  readonly redactor: Redactor;
 
   constructor(
     private readonly cfg: Config,
     private readonly runner: Runner,
     private readonly accounts: AccountRegistry,
     private readonly log: { warn: (o: object, msg: string) => void; info: (o: object, msg: string) => void } = console as never,
-  ) {}
+    shared: { slots?: Slots; redactor?: Redactor } = {},
+  ) {
+    this.slots = shared.slots ?? new Slots(cfg.maxConcurrency, cfg.maxConcurrencyPerAccount);
+    this.redactor = shared.redactor ?? createRedactor(cfg);
+    this.slots.onFree(() => this.pump());
+  }
+
+  private get running(): number {
+    return this.slots.running;
+  }
 
   get tasksDir() {
     return path.join(this.cfg.workspaceDir, 'tasks');
@@ -90,11 +101,11 @@ export class TaskManager {
     return { running: this.running, queued: this.queue.length, maxConcurrency: this.cfg.maxConcurrency, maxConcurrencyPerAccount: this.cfg.maxConcurrencyPerAccount };
   }
 
-  /** Running and queued (pinned) task counts per account. */
+  /** Running work (tasks and session turns) and queued (pinned) task counts per account. */
   accountLoad(id: string): { running: number; queued: number } {
     let queued = 0;
     for (const t of this.queue) if (this.tasks.get(t)?.account === id) queued++;
-    return { running: this.runningPer.get(id) ?? 0, queued };
+    return { running: this.slots.runningOn(id), queued };
   }
 
   /** Resolves which account a new task is pinned to (null = any, chosen at dispatch). */
@@ -198,8 +209,9 @@ export class TaskManager {
     await this.live.get(id)?.done;
   }
 
-  async artifacts(id: string): Promise<ArtifactInfo[]> {
-    return listArtifacts(this.outDir(id));
+  /** Artifact list with redacted names (names that needed redaction get an opaque alias). */
+  artifacts(id: string): Promise<PublicArtifact[]> {
+    return listPublic(this.redactor, this.outDir(id), `/v1/tasks/${id}`);
   }
 
   /** Cancels an active task and waits until its process tree is gone. Returns true if it was active. */
@@ -258,7 +270,7 @@ export class TaskManager {
    * take the next signed-in account with capacity, round-robin.
    */
   private pump(): void {
-    for (let i = 0; i < this.queue.length && this.running < this.cfg.maxConcurrency; ) {
+    for (let i = 0; i < this.queue.length && this.running < this.slots.max; ) {
       const id = this.queue[i]!;
       const rec = this.tasks.get(id)!;
       let account: string | null;
@@ -282,21 +294,20 @@ export class TaskManager {
         i++;
         continue;
       }
+      if (!this.slots.tryAcquire(account)) {
+        i++;
+        continue;
+      }
       this.queue.splice(i, 1);
       rec.account = account;
-      this.running++;
-      this.runningPer.set(account, (this.runningPer.get(account) ?? 0) + 1);
       this.accounts.markUsed(account);
-      void this.execute(id, account).finally(() => {
-        this.running--;
-        this.runningPer.set(account, (this.runningPer.get(account) ?? 1) - 1);
-        this.pump();
-      });
+      // release() wakes every waiter (this pump included) through Slots.onFree.
+      void this.execute(id, account).finally(() => this.slots.release(account));
     }
   }
 
   private hasCapacity(account: string): boolean {
-    return (this.runningPer.get(account) ?? 0) < this.cfg.maxConcurrencyPerAccount;
+    return this.slots.free(account);
   }
 
   private pickRoundRobin(): string | null {
@@ -334,6 +345,8 @@ export class TaskManager {
       await this.finish(rec, 'failed', null, { code: 'runner_error', message: (err as Error).message });
       return;
     }
+    // agy may have refreshed its tokens during the run: learn the current values before redacting.
+    await this.accounts.syncSecrets(this.redactor).catch(() => undefined);
     const parsed = parseAgyJson(result.stdout);
     const output = parsed
       ? {
@@ -374,10 +387,11 @@ ${output.text}`)) {
     return args;
   }
 
+  /** Everything agy produced is redacted here, before it is stored or returned. */
   private async finish(rec: TaskRecord, status: TaskStatus, output: TaskRecord['output'], error: TaskRecord['error']) {
     rec.status = status;
-    rec.output = output;
-    rec.error = error;
+    rec.output = output && this.redactor.deep(output);
+    rec.error = error && this.redactor.deep(error);
     rec.finishedAt = new Date().toISOString();
     this.prompts.delete(rec.id);
     await this.persist(rec).catch((err) => this.log.warn({ taskId: rec.id, err: (err as Error).message }, 'persist failed'));

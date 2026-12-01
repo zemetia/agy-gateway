@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -20,12 +20,43 @@ export type AgyInfo = { installed: boolean | null; version: string | null; check
 export type Exec = (args: string[], env: NodeJS.ProcessEnv, timeoutMs: number) => Promise<{ code: number; stdout: string }>;
 
 /** Environment variables that must never reach an agy child process. */
-const SECRET_ENV = /^AGY_GATEWAY_/;
+const SECRET_ENV = /^AGY_GATEWAY_|^REDACT_|api[_-]?key|secret|passw|token|credential|_KEY$|_AUTH$/i;
+/** Except these, which agy itself needs or which carry no secret. */
+const CHILD_ENV_OK = /^AGY_CLI_FORCE_FILE_TOKEN_STORAGE$/;
 
 export function baseChildEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(process.env)) if (!SECRET_ENV.test(k)) env[k] = v;
+  for (const [k, v] of Object.entries(process.env)) if (CHILD_ENV_OK.test(k) || !SECRET_ENV.test(k)) env[k] = v;
   return env;
+}
+
+/** Files under an account HOME that may hold credentials (agy's file token store and the like). */
+const TOKEN_FILE = /token|cred|oauth|auth|secret|session|account/i;
+const SKIP_DIRS = new Set(['conversations', 'brain', 'cache', 'log', 'logs', 'annotations', 'implicit', 'crashes', 'updater', 'node_modules', 'bin', 'builtin']);
+const MAX_TOKEN_FILE = 256 * 1024;
+
+/** Secret-looking values in a credential file: JSON string leaves, or plain lines. */
+export function secretValues(content: string): string[] {
+  const out: string[] = [];
+  const add = (v: string) => {
+    const t = v.trim();
+    if (t.length >= 12 && !/^(?:true|false|null|\d+(?:\.\d+)?)$/i.test(t) && !/^https?:\/\/\S*$/.test(t)) out.push(t);
+  };
+  try {
+    const walk = (v: unknown, depth: number): void => {
+      if (depth > 20) return;
+      if (typeof v === 'string') add(v);
+      else if (Array.isArray(v)) v.forEach((x) => walk(x, depth + 1));
+      else if (v && typeof v === 'object') Object.values(v).forEach((x) => walk(x, depth + 1));
+    };
+    walk(JSON.parse(content), 0);
+  } catch {
+    for (const line of content.split(/\r?\n/)) {
+      const m = /^[^=:]{1,64}[=:]\s*(.+)$/.exec(line);
+      add(m ? m[1]!.replace(/^["']|["']$/g, '') : line);
+    }
+  }
+  return out;
 }
 
 export const defaultExec =
@@ -51,7 +82,7 @@ export class AccountError extends Error {
 export type AccountRegistryOptions = {
   accountsDir: string;
   /** Directory added to each account's trustedWorkspaces so headless runs are not soft-denied. */
-  trustedDir: string;
+  trustedDir: string | string[];
   forceFileTokenStorage: boolean;
   exec: Exec;
   refreshIntervalMs: number;
@@ -69,6 +100,7 @@ export class AccountRegistry {
   private agy: AgyInfo = { installed: null, version: null, checkedAt: null };
   private timer: NodeJS.Timeout | undefined;
   private inflight: Promise<void> | null = null;
+  private readonly fileCache = new Map<string, { mark: string; values: string[] }>();
 
   constructor(private readonly opts: AccountRegistryOptions) {}
 
@@ -138,6 +170,46 @@ export class AccountRegistry {
     }
   }
 
+  /**
+   * Gives the redactor the exact contents of every account's credential files, so a token that
+   * agy (or a tool it runs) prints is masked even when no pattern recognises it.
+   */
+  async syncSecrets(redactor: { setDynamicSecrets(values: Iterable<string>): void }): Promise<void> {
+    const values: string[] = [];
+    const seen = new Set<string>();
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      if (depth > 6) return;
+      let ents;
+      try {
+        ents = await readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of ents) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) {
+          if (!SKIP_DIRS.has(e.name)) await walk(p, depth + 1);
+        } else if (e.isFile() && TOKEN_FILE.test(e.name) && e.name !== ACCOUNT_META) {
+          seen.add(p);
+          const st = await stat(p).catch(() => null);
+          if (!st || st.size > MAX_TOKEN_FILE) continue;
+          const mark = `${st.size}:${st.mtimeMs}`;
+          let hit = this.fileCache.get(p);
+          if (hit?.mark !== mark) {
+            const content = await readFile(p, 'utf8').catch(() => null);
+            if (content === null) continue;
+            hit = { mark, values: secretValues(content) };
+            this.fileCache.set(p, hit);
+          }
+          values.push(...hit.values);
+        }
+      }
+    };
+    for (const a of this.list()) await walk(this.homeOf(a.id), 0);
+    for (const p of this.fileCache.keys()) if (!seen.has(p)) this.fileCache.delete(p);
+    redactor.setDynamicSecrets(values);
+  }
+
   start(): void {
     void this.refresh();
     this.timer = setInterval(() => void this.refresh(), this.opts.refreshIntervalMs);
@@ -205,8 +277,9 @@ export class AccountRegistry {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return; // unreadable: leave it alone
     }
     const trusted = Array.isArray(settings.trustedWorkspaces) ? (settings.trustedWorkspaces as unknown[]) : [];
-    if (trusted.includes(this.opts.trustedDir)) return;
-    settings.trustedWorkspaces = [...trusted, this.opts.trustedDir];
+    const want = [this.opts.trustedDir].flat().filter((d) => !trusted.includes(d));
+    if (want.length === 0) return;
+    settings.trustedWorkspaces = [...trusted, ...want];
     await mkdir(dir, { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
     await writeFile(tmp, JSON.stringify(settings, null, 2));

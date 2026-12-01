@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { z } from 'zod';
+import { compileExtraPattern, defaultHosts, Redactor, secretsFromEnv, workspaceRoots } from './redact.js';
 
 const bool = z
   .string()
@@ -43,6 +44,27 @@ const EnvSchema = z.object({
   CLEANUP_INTERVAL_SEC: int(600, 10),
 
   RATE_LIMIT_PER_MIN: int(60, 1),
+
+  MAX_SESSIONS: int(8, 1),
+  MAX_SESSIONS_PER_ACCOUNT: int(4, 1),
+  MAX_SESSIONS_PER_TOKEN: int(4, 1),
+  SESSION_IDLE_SEC: int(900, 10),
+  SESSION_DISCONNECT_GRACE_SEC: int(300, 1),
+  SESSION_MAX_QUEUE: int(10, 1),
+  SESSION_STOP_GRACE_SEC: int(10, 1),
+  SESSION_MODE: z.enum(['default', 'accept-edits', 'auto', 'plan']).default('default'),
+  EVENT_BUFFER_MAX: int(2000, 10),
+  EVENT_BUFFER_BYTES: int(2 * 1024 * 1024, 1024),
+
+  WS_ALLOWED_ORIGINS: z.string().default(''),
+  WS_MAX_MESSAGE_BYTES: int(256 * 1024, 1024),
+  WS_HEARTBEAT_SEC: int(30, 1),
+  STREAM_MAX_BUFFERED_BYTES: int(4 * 1024 * 1024, 1024),
+
+  REDACT_EXTRA_PATTERNS: z.string().default(''),
+  REDACT_HOSTS: z.string().default(''),
+  ARTIFACT_MAX_BYTES: int(100 * 1024 * 1024, 1),
+  ARTIFACT_MAX_TEXT_BYTES: int(20 * 1024 * 1024, 1),
 });
 
 export type Config = {
@@ -76,6 +98,24 @@ export type Config = {
   taskTtlMs: number;
   cleanupIntervalMs: number;
   rateLimitPerMin: number;
+  maxSessions: number;
+  maxSessionsPerAccount: number;
+  maxSessionsPerToken: number;
+  sessionIdleMs: number;
+  disconnectGraceMs: number;
+  maxSessionQueue: number;
+  stopGraceMs: number;
+  sessionMode: string;
+  eventBufferMax: number;
+  eventBufferBytes: number;
+  wsAllowedOrigins: string[];
+  wsMaxMessageBytes: number;
+  wsHeartbeatMs: number;
+  streamMaxBufferedBytes: number;
+  redactExtraPatterns: string[];
+  redactHosts: string[];
+  artifactMaxBytes: number;
+  artifactMaxTextBytes: number;
 };
 
 const list = (v: string) =>
@@ -83,6 +123,22 @@ const list = (v: string) =>
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+
+/** The one redactor of a gateway process: built from the config and the process environment. */
+export function createRedactor(cfg: Config, env: NodeJS.ProcessEnv = process.env): Redactor {
+  let real: string | undefined;
+  try {
+    real = realpathSync(cfg.workspaceDir);
+  } catch {
+    real = undefined;
+  }
+  return new Redactor({
+    workspaceDirs: workspaceRoots(cfg.workspaceDir, real),
+    secrets: secretsFromEnv(cfg.tokens, env),
+    hosts: defaultHosts(cfg.redactHosts),
+    extraPatterns: cfg.redactExtraPatterns,
+  });
+}
 
 /** Reads VAR, or the file named by VAR_FILE (Docker secrets). VAR_FILE wins if both are set. */
 export function readSecretEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -114,6 +170,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const [tier, model] = pair.split('=').map((s) => s.trim());
     if (tier && model) tierModels[tier] = model;
   }
+
+  for (const p of e.REDACT_EXTRA_PATTERNS.split(';').map((x) => x.trim()).filter(Boolean)) compileExtraPattern(p);
 
   if (e.ACCOUNT_SELECTION === 'default' && !e.DEFAULT_ACCOUNT) {
     throw new Error('ACCOUNT_SELECTION=default requires DEFAULT_ACCOUNT');
@@ -150,5 +208,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     taskTtlMs: e.TASK_TTL_SEC * 1000,
     cleanupIntervalMs: e.CLEANUP_INTERVAL_SEC * 1000,
     rateLimitPerMin: e.RATE_LIMIT_PER_MIN,
+    maxSessions: e.MAX_SESSIONS,
+    maxSessionsPerAccount: e.MAX_SESSIONS_PER_ACCOUNT,
+    maxSessionsPerToken: e.MAX_SESSIONS_PER_TOKEN,
+    sessionIdleMs: e.SESSION_IDLE_SEC * 1000,
+    disconnectGraceMs: e.SESSION_DISCONNECT_GRACE_SEC * 1000,
+    maxSessionQueue: e.SESSION_MAX_QUEUE,
+    stopGraceMs: e.SESSION_STOP_GRACE_SEC * 1000,
+    sessionMode: e.SESSION_MODE,
+    eventBufferMax: e.EVENT_BUFFER_MAX,
+    eventBufferBytes: e.EVENT_BUFFER_BYTES,
+    wsAllowedOrigins: list(e.WS_ALLOWED_ORIGINS).map((o) => o.toLowerCase()),
+    wsMaxMessageBytes: e.WS_MAX_MESSAGE_BYTES,
+    wsHeartbeatMs: e.WS_HEARTBEAT_SEC * 1000,
+    streamMaxBufferedBytes: e.STREAM_MAX_BUFFERED_BYTES,
+    // ";" separates patterns: they may contain commas ({8,64}).
+    redactExtraPatterns: e.REDACT_EXTRA_PATTERNS.split(';').map((p) => p.trim()).filter(Boolean),
+    redactHosts: list(e.REDACT_HOSTS),
+    artifactMaxBytes: e.ARTIFACT_MAX_BYTES,
+    artifactMaxTextBytes: e.ARTIFACT_MAX_TEXT_BYTES,
   };
 }

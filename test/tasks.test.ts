@@ -58,7 +58,7 @@ describe('TaskManager', () => {
     expect(call.env.HOME).toBe(path.join(cfg.accountsDir, 'main'));
     expect(call.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('true');
     expect(call.timeoutMs).toBe(300_000);
-    expect(await m.artifacts(rec.id)).toEqual([{ name: 'chart.png', mime: 'image/png', size: PNG.length }]);
+    expect(await m.artifacts(rec.id)).toEqual([{ name: 'chart.png', mime: 'image/png', size: PNG.length, ref: 'chart.png', url: `/v1/tasks/${rec.id}/artifacts/chart.png` }]);
   });
 
   it('never passes gateway tokens to the agy process', async () => {
