@@ -62,7 +62,7 @@ docker rm -f gw >/dev/null
 # ---------------- part 2: stub agy, process-tree cleanup ----------------
 stub=$(mktemp -d)
 cp ci/agy-stub.sh "$stub/agy"
-cp test/fake-acp.mjs test/fake-agy-login.mjs "$stub/"
+cp test/fake-acp.mjs test/fake-agy-login.mjs test/fake-agy-log.mjs "$stub/"
 chmod 0755 "$stub" "$stub/agy" && chmod 0644 "$stub"/*.mjs
 docker run -d --name gw-stub "${harden[@]}" -e AGY_GATEWAY_TOKENS="$TOKEN" -e AGY_BIN=/stub/agy -e TASK_ENGINE=print \
   -e SESSION_STOP_GRACE_SEC=2 -e KILL_GRACE_SEC=2 -v "$stub:/stub:ro" -p 127.0.0.1:18081:8080 "$IMAGE" >/dev/null
@@ -155,6 +155,23 @@ curl -fsS -X POST "${AUTH[@]}" "${JSON[@]}" -d '{}' "http://127.0.0.1:18081/v1/s
 sleep 1
 procs | grep -q 'fake-acp.mjs' || fail "stop killed the session process (it must stay)"
 ok "stop: turn cancelled, agy process still there"
+
+# "Verification Required": agy answers only that header and logs Google's error (with the link)
+# to its own log under the account HOME. The turn must fail, the account must be marked with the
+# link, and work pinned to it must be refused with the link.
+sid=$(curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"text":"VERIFY","account":"stub"}' $G/v1/sessions | jq -r .id)
+vurl='https://accounts.google.com/v3/signin/continue?plt=FAKE123&flowName=VerifyAccount'
+marked=""
+for _ in $(seq 1 50); do
+  marked=$(curl -fsS "${AUTH[@]}" "$G/v1/accounts" | jq -c '.accounts[] | select(.id == "stub")')
+  echo "$marked" | jq -e '.verificationRequired == true' >/dev/null && break
+  sleep 0.2
+done
+echo "$marked" | jq -e --arg u "$vurl" '.verificationRequired == true and .verification.url == $u' >/dev/null || fail "account not marked with the link: $marked"
+code=$(curl -sS -o /tmp/v409.json -w '%{http_code}' "${AUTH[@]}" "${JSON[@]}" -d '{"prompt":"hi","account":"stub","mode":"sync"}' $G/v1/tasks)
+[ "$code" = 409 ] && jq -e --arg u "$vurl" '.error == "account_verification_required" and .verificationUrl == $u' /tmp/v409.json >/dev/null || fail "pinned task not refused with the link: $code $(cat /tmp/v409.json)"
+curl -fsS -X DELETE "${AUTH[@]}" "$G/v1/sessions/$sid" >/dev/null
+ok "Verification Required: turn failed, account marked with Google's link, pinned task 409 with the link"
 docker stop -t 20 gw-stub >/dev/null
 logs=$(docker logs gw-stub 2>&1)
 echo "$logs" | grep -q '"msg":"shutting down"' || { echo "$logs" | tail -20; fail "gateway did not shut down cleanly"; }
