@@ -1,0 +1,46 @@
+# CI for agy-gateway: unit/route tests with agy mocked, then a real image build and container
+# checks (see ci/container-checks.sh). No secrets are used; tokens are random placeholders and no
+# Google account is signed in, so no prompt ever reaches Google.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    needs: test
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build image (pinned agy 1.5.20, SHA-512 checked)
+        run: docker build -t agy-gateway:ci .
+      - name: Container checks (real agy, then a stub agy for process cleanup)
+        run: bash ci/container-checks.sh agy-gateway:ci
