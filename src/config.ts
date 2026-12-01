@@ -67,6 +67,7 @@ const EnvSchema = z.object({
   REDACT_HOSTS: z.string().default(''),
   ARTIFACT_MAX_BYTES: int(100 * 1024 * 1024, 1),
   ARTIFACT_MAX_TEXT_BYTES: int(20 * 1024 * 1024, 1),
+  AGY_LOGIN_TIMEOUT_SEC: int(600, 30),
 });
 
 export type Config = {
@@ -120,6 +121,7 @@ export type Config = {
   redactHosts: string[];
   artifactMaxBytes: number;
   artifactMaxTextBytes: number;
+  loginTimeoutMs: number;
 };
 
 const list = (v: string) =>
@@ -233,5 +235,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     redactHosts: list(e.REDACT_HOSTS),
     artifactMaxBytes: e.ARTIFACT_MAX_BYTES,
     artifactMaxTextBytes: e.ARTIFACT_MAX_TEXT_BYTES,
+    loginTimeoutMs: e.AGY_LOGIN_TIMEOUT_SEC * 1000,
   };
 }

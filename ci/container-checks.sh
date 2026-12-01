@@ -62,15 +62,17 @@ docker rm -f gw >/dev/null
 # ---------------- part 2: stub agy, process-tree cleanup ----------------
 stub=$(mktemp -d)
 cp ci/agy-stub.sh "$stub/agy"
-cp test/fake-acp.mjs "$stub/fake-acp.mjs"
-chmod 0755 "$stub" "$stub/agy" && chmod 0644 "$stub/fake-acp.mjs"
+cp test/fake-acp.mjs test/fake-agy-login.mjs "$stub/"
+chmod 0755 "$stub" "$stub/agy" && chmod 0644 "$stub"/*.mjs
 docker run -d --name gw-stub "${harden[@]}" -e AGY_GATEWAY_TOKENS="$TOKEN" -e AGY_BIN=/stub/agy -e TASK_ENGINE=print \
   -e SESSION_STOP_GRACE_SEC=2 -e KILL_GRACE_SEC=2 -v "$stub:/stub:ro" -p 127.0.0.1:18081:8080 "$IMAGE" >/dev/null
 wait_health 18081 '.agy.installed == true' >/dev/null || { docker logs gw-stub; fail "stub container not healthy"; }
-docker exec gw-stub mkdir -p /data/accounts/stub
-curl -fsS "${AUTH[@]}" 'http://127.0.0.1:18081/v1/accounts?refresh=1' | jq -e '.accounts[0].loggedIn == true' >/dev/null || fail "stub account not signed in"
+G=http://127.0.0.1:18081
+acct() { curl -fsS "${AUTH[@]}" "$G/v1/accounts?refresh=1" | jq -c ".accounts[] | select(.id == \"$1\")"; }
 
 procs() { docker top gw-stub -eo pid,args | tail -n +2; }
+
+
 until_procs() { # <grep -E pattern> <expected count op> e.g. "sleep 6(11|22|33)" 3
   for _ in $(seq 1 50); do
     n=$(procs | grep -cE "$1" || true)
@@ -86,6 +88,49 @@ gone() { # <pattern>
   done
   return 1
 }
+
+# ---- login 1: import a login made on another computer (tools/push-login.mjs -> PUT credential)
+fakecred=$(mktemp)
+cat >"$fakecred" <<'JSON'
+{"token":{"access_token":"ya29.ci-placeholder-access","token_type":"Bearer","refresh_token":"1//0ci-placeholder-refresh-token","expiry":"2030-01-01T00:00:00Z","expires_in":3599},"auth_method":"personal","id_token_email":"ci.owner@example.com"}
+JSON
+out=$(AGY_GATEWAY_URL=$G AGY_GATEWAY_TOKEN=$TOKEN node tools/push-login.mjs stub --from-file "$fakecred" --label "CI import")
+echo "$out"
+echo "$out" | grep -q 'placeholder' && fail "push-login printed the credential"
+acct stub | jq -e '.loggedIn == true and .email == "ci.owner@example.com" and .label == "CI import"' >/dev/null || fail "imported account not signed in: $(acct stub)"
+mode=$(docker exec gw-stub stat -c '%a %U' /data/accounts/stub/.gemini/antigravity-cli/antigravity-oauth-token)
+[ "$mode" = "600 node" ] || fail "credential file mode/owner is '$mode'"
+docker logs gw-stub 2>&1 | grep -q 'placeholder' && fail "credential value in the gateway log"
+ok "import over the API: signed in with the e-mail from the credential, file 0600, nothing echoed or logged"
+
+# ---- login 2: import through docker exec (no reachable port): push-login --stdout | import-login
+node tools/push-login.mjs viaexec --from-file "$fakecred" --stdout | docker exec -i gw-stub import-login viaexec
+acct viaexec | jq -e '.loggedIn == true and .email == "ci.owner@example.com"' >/dev/null || fail "import-login account not signed in"
+ok "import through docker exec: signed in"
+
+# ---- login 3: sign-in over the API (URL + code), as agy acp --login does it
+curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"id":"dev","label":"device"}' $G/v1/accounts >/dev/null
+st=$(curl -fsS -X POST "${AUTH[@]}" $G/v1/accounts/dev/login)
+echo "$st" | jq -e '.status == "waiting_for_code" and (.url | startswith("https://accounts.google.com/o/oauth2/auth?")) and .codeUrl == "/v1/accounts/dev/login/code"' >/dev/null || fail "login start: $st"
+procs | grep -q fake-agy-login || fail "no login process running"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${AUTH[@]}" $G/v1/accounts/dev/login)" = 409 ] || fail "second concurrent login not refused"
+curl -fsS -X POST "${AUTH[@]}" "${JSON[@]}" -d '{"code":"WRONG"}' $G/v1/accounts/dev/login/code | jq -e '.status == "failed"' >/dev/null || fail "wrong code not refused"
+curl -fsS -X POST "${AUTH[@]}" $G/v1/accounts/dev/login | jq -e '.status == "waiting_for_code"' >/dev/null || fail "restart login"
+curl -fsS -X POST "${AUTH[@]}" "${JSON[@]}" -d '{"code":"4/GOOD-code"}' $G/v1/accounts/dev/login/code | jq -e '.status == "succeeded" and .account.loggedIn == true and .account.email == "signed.in@example.com"' >/dev/null || fail "login with code failed"
+gone 'fake-agy-login' || { procs; fail "login process left behind"; }
+ok "sign-in over the API: URL, 409 for a second one, wrong code refused, good code signs in, no process left"
+
+# ---- logout
+curl -fsS -X DELETE "${AUTH[@]}" $G/v1/accounts/viaexec/credential | jq -e '.loggedIn == false and .removed == true' >/dev/null || fail "logout"
+docker exec gw-stub test ! -e /data/accounts/viaexec/.gemini/antigravity-cli/antigravity-oauth-token || fail "credential still there after logout"
+ok "logout removes the credential"
+
+# ---- a restart keeps the logins (volume-less container: same container, restarted)
+docker restart -t 20 gw-stub >/dev/null
+wait_health 18081 '.agy.installed == true' >/dev/null || fail "not healthy after restart"
+acct stub | jq -e '.loggedIn == true' >/dev/null || fail "login lost after restart"
+acct dev | jq -e '.loggedIn == true' >/dev/null || fail "device login lost after restart"
+ok "restart: accounts still signed in"
 
 # Task (print engine): cancel must kill the group and the setsid'd escapee.
 id=$(curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"prompt":"wait","mode":"async"}' http://127.0.0.1:18081/v1/tasks | jq -r .id)

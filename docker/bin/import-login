@@ -1,0 +1,55 @@
+#!/bin/sh
+# Installs an agy login read from stdin as gateway account <id>, inside the container:
+#
+#   node tools/push-login.mjs main --stdout | ssh user@server docker exec -i <container> import-login main
+#
+# The JSON (agy's keyring credential) is written to
+# $ACCOUNTS_DIR/<id>/.gemini/antigravity-cli/antigravity-oauth-token (mode 0600), the file agy
+# reads with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true, then checked with `agy models`. It is never
+# printed. Refresh the gateway afterwards: GET /v1/accounts?refresh=1 (or wait for the health check).
+set -eu
+
+ACCOUNTS_DIR="${ACCOUNTS_DIR:-/data/accounts}"
+id="${1:-}"
+if ! printf '%s' "$id" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$'; then
+  echo "usage: ... | import-login <account-id>" >&2
+  exit 2
+fi
+if [ -t 0 ]; then
+  echo "import-login reads the credential from stdin (pipe it from push-login.mjs --stdout)" >&2
+  exit 2
+fi
+
+home="$ACCOUNTS_DIR/$id"
+umask 077
+mkdir -p "$home/.gemini/antigravity-cli"
+file="$home/.gemini/antigravity-cli/antigravity-oauth-token"
+
+node - "$file" "$home/account.json" <<'JS'
+const fs = require('node:fs');
+const [file, metaFile] = process.argv.slice(2);
+let raw = '';
+try { raw = fs.readFileSync(0, 'utf8'); } catch {}
+let cred;
+try { cred = JSON.parse(raw); } catch { console.error('import-login: stdin is not JSON'); process.exit(1); }
+if (typeof cred?.token?.refresh_token !== 'string' || typeof cred?.token?.access_token !== 'string') {
+  console.error('import-login: not an agy credential (token.access_token / token.refresh_token missing)');
+  process.exit(1);
+}
+fs.writeFileSync(`${file}.tmp`, JSON.stringify(cred), { mode: 0o600 });
+fs.renameSync(`${file}.tmp`, file);
+let meta = {};
+try { meta = JSON.parse(fs.readFileSync(metaFile, 'utf8')); } catch {}
+if (typeof cred.id_token_email === 'string' && cred.id_token_email.includes('@')) meta.email = cred.id_token_email;
+meta.addedAt ??= new Date().toISOString();
+fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 });
+console.error(`import-login: credential for ${meta.email ?? 'unknown e-mail'} installed`);
+JS
+
+if agy-as "$id" models >/dev/null 2>&1; then
+  echo "OK: account '$id' is signed in. Refresh the gateway: GET /v1/accounts?refresh=1"
+else
+  rm -f "$file"
+  echo "ERROR: agy cannot use this login ('agy models' failed); it was removed." >&2
+  exit 1
+fi

@@ -3,13 +3,14 @@ import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import { z } from 'zod';
-import { AccountError, type AccountRegistry } from './accounts.js';
+import { ACCOUNT_ID_RE, AccountError, type AccountRegistry } from './accounts.js';
 import { ArtifactError, readArtifact } from './artifacts.js';
 import { RateLimiter, TokenAuth } from './auth.js';
 import type { Config } from './config.js';
 import { EVENT_VERSION, type SessionEvent } from './events.js';
 import { FileRejected, sanitizeFilename, uniqueName, validateInputFile } from './files.js';
 import type { Redactor } from './redact.js';
+import { LoginManager, SIGN_IN_URL } from './login.js';
 import { SessionError, SessionManager, type Session } from './sessions.js';
 import { isTaskId, QueueFullError, TaskManager, type InputFile, type TaskRecord } from './tasks.js';
 
@@ -21,12 +22,14 @@ declare module 'fastify' {
   }
 }
 
-export type AppDeps = { cfg: Config; tasks: TaskManager; accounts: AccountRegistry; sessions?: SessionManager; logStream?: NodeJS.WritableStream };
+export type AppDeps = { cfg: Config; tasks: TaskManager; accounts: AccountRegistry; sessions?: SessionManager; logins?: LoginManager; logStream?: NodeJS.WritableStream };
 
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 /** Links the gateway builds itself; artifact names in them were already redacted (or aliased). */
-const OWN_LINK = new RegExp(`^/v1/(?:tasks|sessions)/${UUID}(?:/(?:events|ws|messages|stop|artifacts/([^\\s?#]*)))?$`);
+const OWN_LINK = new RegExp(
+  `^/v1/(?:(?:tasks|sessions)/${UUID}(?:/(?:events|ws|messages|stop|artifacts/([^\\s?#]*)))?|accounts/[a-z0-9][a-z0-9_-]{0,31}/(?:login|login/code|credential|logout))$`,
+);
 const QUERY_SECRET = /^(?:token|access_token|auth|authorization|api_key|apikey|key|bearer)$/i;
 
 const boolish = z.preprocess((v) => (typeof v === 'string' ? ['1', 'true', 'yes', 'on'].includes(v.toLowerCase()) : v), z.boolean());
@@ -89,8 +92,9 @@ class BadRequest extends Error {}
 
 type RawUpload = { name: string; mime: string | undefined; data: Buffer };
 
-export async function buildApp({ cfg, tasks, accounts, sessions: given, logStream }: AppDeps): Promise<FastifyInstance> {
+export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: givenLogins, logStream }: AppDeps): Promise<FastifyInstance> {
   const redactor = tasks.redactor;
+  const logins = givenLogins ?? new LoginManager(accounts, redactor, { agyBin: cfg.agyBin, timeoutMs: cfg.loginTimeoutMs, killGraceMs: cfg.killGraceMs });
   const sessions = given ?? new SessionManager({ cfg, accounts, redactor, slots: tasks.slots });
   if (!given) {
     await sessions.init();
@@ -141,6 +145,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logStrea
   app.addHook('onClose', async () => {
     clearInterval(pruneTimer);
     if (!given) await sessions.close();
+    if (!givenLogins) logins.close();
   });
   const schema = taskSchema(cfg);
   const sSchema = sessionSchema(cfg);
@@ -169,6 +174,9 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logStrea
 
   // Safety net: every JSON response goes through the redactor, whatever route produced it.
   const safeLink = (s: string) => {
+    // Google's sign-in page for POST /v1/accounts/:id/login: public client id, PKCE challenge and
+    // state only. The owner needs it intact; nothing secret is in it.
+    if (SIGN_IN_URL.test(s)) return true;
     const m = OWN_LINK.exec(s);
     if (!m) return false;
     if (m[1] === undefined) return true;
@@ -279,8 +287,109 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logStrea
           lastUsedAt: a.lastUsedAt,
           ...tasks.accountLoad(a.id),
           sessions: sessions.countOn(a.id),
+          login: logins.get(a.id)?.status ?? null,
         })),
       };
+    });
+
+    // ---- account sign-in over the API ----
+    const accountView = (id: string) => {
+      const a = accounts.get(id)!;
+      return { id: a.id, email: a.email, label: a.label, loggedIn: a.loggedIn, checkedAt: a.checkedAt, login: logins.get(id) };
+    };
+    const needAccount = (id: string) => {
+      if (!accounts.get(id)) throw new AccountError(`unknown account "${id}"`, 404, 'unknown_account');
+    };
+    const meta = z.object({ email: z.string().trim().email().max(200).optional(), label: z.string().trim().min(1).max(200).optional() });
+
+    v1.post('/accounts', async (req, reply) => {
+      req.keepEmails = true;
+      const b = meta.extend({ id: z.string() }).parse(req.body ?? {});
+      if (accounts.get(b.id)) throw new AccountError(`account "${b.id}" already exists`, 409, 'account_exists');
+      await accounts.create(b.id, { email: b.email, label: b.label });
+      req.log.info({ account: b.id }, 'account created');
+      return reply.code(201).send(accountView(b.id));
+    });
+
+    v1.get<{ Params: { id: string } }>('/accounts/:id', async (req) => {
+      req.keepEmails = true;
+      needAccount(req.params.id);
+      return accountView(req.params.id);
+    });
+
+    v1.patch<{ Params: { id: string } }>('/accounts/:id', async (req) => {
+      req.keepEmails = true;
+      needAccount(req.params.id);
+      const b = meta.parse(req.body ?? {});
+      await accounts.writeMeta(req.params.id, b);
+      return accountView(req.params.id);
+    });
+
+    v1.post<{ Params: { id: string } }>('/accounts/:id/login', async (req, reply) => {
+      req.keepEmails = true;
+      needAccount(req.params.id);
+      const l = await logins.start(req.params.id);
+      req.log.info({ account: req.params.id, status: l.status }, 'sign-in started');
+      return reply.code(l.status === 'failed' ? 502 : 202).send(l);
+    });
+
+    v1.get<{ Params: { id: string } }>('/accounts/:id/login', async (req, reply) => {
+      needAccount(req.params.id);
+      const l = logins.get(req.params.id);
+      return l ?? reply.code(404).send({ error: 'no_login', message: 'no sign-in was started for this account' });
+    });
+
+    v1.post<{ Params: { id: string } }>('/accounts/:id/login/code', async (req) => {
+      req.keepEmails = true;
+      needAccount(req.params.id);
+      const { code } = z.object({ code: z.string().min(1).max(4096) }).parse(req.body ?? {});
+      const l = await logins.submitCode(req.params.id, code);
+      req.log.info({ account: req.params.id, status: l.status }, 'sign-in code submitted');
+      return { ...l, account: accountView(req.params.id) };
+    });
+
+    // Import a login made elsewhere (tools/push-login.mjs): the JSON agy keeps in the keyring.
+    const credential = z.object({
+      token: z.object({
+        access_token: z.string().min(1).max(8192),
+        refresh_token: z.string().min(1).max(8192),
+        token_type: z.string().max(40).optional(),
+        expiry: z.string().max(64).optional(),
+        expires_in: z.number().optional(),
+      }),
+      auth_method: z.string().max(64).optional(),
+      id_token_email: z.string().max(320).optional(),
+      writer_id: z.string().max(200).optional(),
+    });
+    v1.put<{ Params: { id: string } }>('/accounts/:id/credential', { bodyLimit: 64 * 1024 }, async (req, reply) => {
+      req.keepEmails = true;
+      if (!ACCOUNT_ID_RE.test(req.params.id)) throw new AccountError('invalid account id', 400, 'invalid_account_id');
+      if (logins.active(req.params.id)) throw new AccountError('a sign-in is in progress for this account', 409, 'login_in_progress');
+      const parsed = credential.safeParse(req.body);
+      // Field paths only: never echo any part of the credential.
+      if (!parsed.success) return reply.code(400).send({ error: 'invalid_credential', fields: [...new Set(parsed.error.issues.map((i) => i.path.join('.')))] });
+      const r = await accounts.importCredential(req.params.id, parsed.data);
+      await accounts.syncSecrets(redactor).catch(() => undefined);
+      req.log.info({ account: req.params.id, loggedIn: r.loggedIn }, 'credential imported');
+      if (!r.loggedIn) return reply.code(422).send({ error: 'credential_rejected', message: 'agy could not use this login (`agy models` failed); it was not kept' });
+      return accountView(req.params.id);
+    });
+
+    const logout = async (req: FastifyRequest<{ Params: { id: string } }>) => {
+      req.keepEmails = true;
+      needAccount(req.params.id);
+      logins.cancel(req.params.id);
+      const removed = await accounts.removeCredential(req.params.id);
+      req.log.info({ account: req.params.id }, 'account signed out');
+      return { ...accountView(req.params.id), removed };
+    };
+    v1.delete<{ Params: { id: string } }>('/accounts/:id/credential', logout);
+    v1.post<{ Params: { id: string } }>('/accounts/:id/logout', logout);
+
+    v1.delete<{ Params: { id: string } }>('/accounts/:id/login', async (req, reply) => {
+      needAccount(req.params.id);
+      const l = logins.cancel(req.params.id);
+      return l ?? reply.code(404).send({ error: 'no_login', message: 'no sign-in was started for this account' });
     });
 
     v1.get<{ Params: { id: string }; Querystring: { inline?: string } }>('/tasks/:id', async (req, reply) => {

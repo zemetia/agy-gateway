@@ -16,7 +16,7 @@ Gateway HTTP kecil yang membungkus **Antigravity CLI (`agy`)**, agen Gemini dari
 2. [Model keamanan](#model-keamanan)
 3. [Fakta tentang agy (sudah dicek)](#fakta-tentang-agy-sudah-dicek)
 4. [Setup di Dokploy](#setup-di-dokploy)
-5. [Login agy (sekali per akun)](#login-agy-sekali-per-akun)
+5. [Login agy (sekali per akun)](#login-agy-sekali-per-akun): kirim login dari komputer, login lewat API, atau docker exec
 6. [Konfigurasi (.env)](#konfigurasi-env)
 7. [API v1](#api-v1)
 8. [Sesi interaktif: WebSocket dan SSE](#sesi-interaktif-websocket-dan-sse)
@@ -103,7 +103,7 @@ Diperiksa pada agy **1.5.20** (`agy --help`, `agy models`, dokumentasi resmi di 
 
    Sambungkan aplikasi pemanggil (zemetiash, bot WA) ke network yang sama. Alternatif yang lebih praktis: set `AGY_NETWORK=dokploy-network` di `.env`, karena aplikasi Dokploy biasanya sudah ada di network itu. Network ini tetap privat di server, tetapi dipakai bersama semua aplikasi Dokploy.
 
-2. Di Dokploy: **Create Service → Compose**, arahkan ke repo ini (atau upload), dengan compose path `docker-compose.yml`.
+2. Di Dokploy: **Create Service → Compose**, provider **GitHub**, repo `zemetia/agy-gateway` (repo privat: hubungkan akun GitHub di Dokploy dulu), branch `main`, compose path `docker-compose.yml`. Dokploy mem-build image dari `Dockerfile` di repo (agy 1.5.20 di-pin dengan SHA-512); build yang sama dijalankan CI pada setiap push ke `main`.
 3. Di tab **Environment**, salin isi `.env.example`, lalu isi minimal:
 
    ```env
@@ -113,7 +113,7 @@ Diperiksa pada agy **1.5.20** (`agy --help`, `agy models`, dokumentasi resmi di 
    Buat token dengan `openssl rand -hex 32`, satu token per aplikasi.
 4. **Jangan** menambahkan domain/port di Dokploy untuk service ini. Gateway tidak perlu diekspos ke internet.
 5. Deploy. Volume `agy-accounts` (state login) dan `agy-workspace` (task) akan dibuat otomatis dan tetap ada saat redeploy.
-6. Login akun agy (lihat bagian berikutnya), lalu cek:
+6. Login akun agy (lihat bagian berikutnya; paling mudah: `node tools/push-login.mjs main --stdout | ssh user@server docker exec -i <container> import-login main`), lalu cek:
 
    ```bash
    docker exec -it <container> node -e "fetch('http://127.0.0.1:8080/health').then(r=>r.text()).then(console.log)"
@@ -125,7 +125,83 @@ Dari container lain di network yang sama, base URL-nya adalah **`http://agy-gate
 
 ## Login agy (sekali per akun)
 
-Setiap akun Google disimpan di `/data/accounts/<id>/` pada volume `agy-accounts`, jadi login tetap ada walaupun container dibuat ulang. Gunakan akun **Anda sendiri**. Gateway tidak pernah login sendiri.
+Setiap akun Google disimpan di `/data/accounts/<id>/` pada volume `agy-accounts`, jadi login tetap ada walaupun container di-restart atau dibuat ulang. Gunakan akun **Anda sendiri**.
+
+Di dalam container, agy menyimpan login-nya sebagai file (karena `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`):
+
+```
+/data/accounts/<id>/.gemini/antigravity-cli/antigravity-oauth-token     (permission 0600)
+{"token":{"access_token":"…","token_type":"Bearer","refresh_token":"…","expiry":"…","expires_in":3599},
+ "auth_method":"…","id_token_email":"anda@gmail.com","writer_id":"…"}
+```
+
+Isinya sama persis dengan yang disimpan agy di keyring OS (service `gemini`, account `antigravity`; di Windows: Credential Manager `gemini:antigravity`). Nama file ditemukan dengan membongkar fungsi `auth.NewCLITokenStorage` di binary agy 1.5.20, lalu dibuktikan langsung: agy sendiri menulis file ini saat login lewat API, dan `agy models` berhasil dengan file hasil impor. agy **memperbarui sendiri** access token yang kedaluwarsa memakai refresh token dan menulis ulang file ini (sudah diuji: access token dan `expiry` berganti, refresh token tetap). Jadi login tetap jalan berminggu-minggu selama refresh token tidak dicabut Google (misalnya karena ganti password atau "hapus akses" di akun Google).
+
+Ada tiga cara login. Semuanya tidak pernah mengembalikan atau mencatat isi token.
+
+### Cara 1 (utama): login di komputer, lalu kirim ke server
+
+Cara ini meniru ArchaDev ("save current agy login"): Anda login agy seperti biasa di komputer sendiri (dengan browser), lalu login itu disalin ke gateway.
+
+1. Di komputer Anda (Windows, macOS, atau Linux), login agy seperti biasa: jalankan `agy`, login di browser, selesai. Cek dengan `agy models`.
+2. Ambil repo ini (cukup file [`tools/push-login.mjs`](tools/push-login.mjs), butuh Node 22, tanpa dependency).
+3. Kirim login ke gateway. Pilih salah satu:
+
+   **a. Lewat SSH + docker exec** (cocok untuk Dokploy, karena gateway tidak punya port publik):
+
+   ```bash
+   node tools/push-login.mjs main --stdout | ssh user@server docker exec -i <container> import-login main
+   ```
+
+   **b. Lewat API**, kalau gateway bisa dijangkau dari komputer Anda (tunnel SSH, VPN, atau dari container di network yang sama):
+
+   ```bash
+   # token dan URL hanya lewat environment, tidak pernah sebagai argumen
+   export AGY_GATEWAY_URL=http://127.0.0.1:8080
+   export AGY_GATEWAY_TOKEN=...            # salah satu token di AGY_GATEWAY_TOKENS
+   node tools/push-login.mjs main --label "Akun utama"
+   # OK: gateway account "main" is signed in as anda@gmail.com (loggedIn: true). Source: OS keyring.
+   ```
+
+   Contoh tunnel SSH ke container tanpa port publik: `ssh -L 8080:<ip-container>:8080 user@server` (IP dari `docker inspect <container>`).
+4. Cek: `GET /v1/accounts` (atau `?refresh=1` setelah cara 3a) menampilkan `"loggedIn": true` dan email akun.
+
+Yang dilakukan alat ini: membaca kredensial agy dari keyring OS (atau dari file storage agy, atau dari `--from-file <path>`), mengirimnya ke `PUT /v1/accounts/<id>/credential` (atau ke stdout untuk `import-login`). Gateway menulisnya ke file di atas dengan permission 0600, lalu menjalankan `agy models` dengan akun itu. Akun baru ditandai login **hanya** kalau `agy models` berhasil; kalau gagal, file dihapus lagi (422 `credential_rejected`). Email diambil dari `id_token_email`. Login agy di komputer Anda hanya dibaca, tidak diubah. `--stdout` menolak menulis ke terminal, jadi kredensial tidak tampil di layar.
+
+Catatan: refresh token yang sama sekarang dipakai di dua tempat (komputer Anda dan server). Itu diizinkan Google. Kalau Anda logout agy di komputer, login di server tidak ikut hilang; untuk mencabutnya, pakai logout di bawah.
+
+### Cara 2: login lewat API (URL + kode)
+
+Untuk akun yang tidak login di komputer mana pun. Gateway menjalankan `agy acp --login` (fitur "ACP terminal auth" milik agy) dengan HOME akun itu. agy mencetak URL sign-in Google lalu menunggu kode.
+
+```bash
+H="Authorization: Bearer $TOKEN"
+# 1. buat akun (email/label opsional)
+curl -s $GW/v1/accounts -H "$H" -H 'Content-Type: application/json' -d '{"id":"kedua","label":"Akun kedua"}'
+# 2. mulai login -> {"status":"waiting_for_code","url":"https://accounts.google.com/o/oauth2/auth?...","codeUrl":"/v1/accounts/kedua/login/code",...}
+curl -s -X POST $GW/v1/accounts/kedua/login -H "$H"
+# 3. buka "url" di browser, login dengan akun Google, setujui.
+#    Google lalu membuka halaman di antigravity.google yang menampilkan kode otorisasi.
+# 4. kirim kode itu (atau alamat lengkap halaman tersebut)
+curl -s $GW/v1/accounts/kedua/login/code -H "$H" -H 'Content-Type: application/json' -d '{"code":"4/0A..."}'
+#    -> {"status":"succeeded", "account":{"loggedIn":true,"email":"..."}}
+curl -s $GW/v1/accounts/kedua/login -H "$H"            # status
+curl -s -X DELETE $GW/v1/accounts/kedua/login -H "$H"  # batalkan
+```
+
+Aturan: satu login per akun dalam satu waktu (409 `login_in_progress`), batas waktu `AGY_LOGIN_TIMEOUT_SEC` (default 600 detik, lalu status `expired`), dan proses agy selalu dimatikan setelah selesai, gagal, dibatalkan, atau kedaluwarsa. Kode hanya berlaku untuk proses agy yang sedang menunggu itu (PKCE), jadi jangan restart gateway di tengah login. Agar tidak membuka browser di server, proses login hanya diberi direktori agy di `PATH`. URL sign-in dikembalikan utuh (lolos redaksi karena hanya berisi client id publik, challenge PKCE, dan state); hal lain di respons tetap diredaksi.
+
+### Logout dan data akun
+
+```bash
+curl -s -X POST $GW/v1/accounts/kedua/logout -H "$H"           # atau DELETE /v1/accounts/kedua/credential
+curl -s -X PATCH $GW/v1/accounts/kedua -H "$H" -H 'Content-Type: application/json' -d '{"label":"Cadangan"}'
+curl -s $GW/v1/accounts/kedua -H "$H"
+```
+
+Logout menghapus file kredensial akun itu dan menandainya logout. Ini tidak mencabut token di sisi Google; untuk itu, hapus akses "Antigravity" di pengaturan keamanan akun Google.
+
+### Cara 3 (cadangan): docker exec interaktif
 
 ```bash
 # Cari nama container (di Dokploy biasanya diawali nama project)
@@ -272,6 +348,20 @@ Membatalkan task kalau masih berjalan (process tree dibunuh), lalu menghapus wor
 ### `GET /v1/accounts`
 
 Menampilkan daftar akun: `id`, `email`, `label`, `loggedIn`, `checkedAt`, `lastUsedAt`, `running` (task + turn sesi yang sedang jalan), `queued`, dan `sessions`. Token atau isi file auth tidak pernah ditampilkan. Ini satu-satunya route yang **tidak** menyamarkan email (sesuai permintaan), hal lain tetap diredaksi. Tambahkan `?refresh=1` untuk memindai ulang dan mengecek login saat itu juga.
+
+### Akun: ringkasan route
+
+| Route | Fungsi |
+| --- | --- |
+| `POST /v1/accounts` | Buat akun `{id, email?, label?}` → 201. |
+| `GET /v1/accounts/:id`, `PATCH /v1/accounts/:id` | Lihat akun; ubah `email`/`label`. |
+| `PUT /v1/accounts/:id/credential` | Impor login agy (JSON dari keyring/file agy, biasanya lewat `tools/push-login.mjs`). Akun dibuat kalau belum ada. 200 kalau `agy models` berhasil, 422 `credential_rejected` kalau tidak (file tidak disimpan), 400 `invalid_credential` dengan nama field saja. Isinya tidak pernah dikembalikan. |
+| `DELETE /v1/accounts/:id/credential`, `POST /v1/accounts/:id/logout` | Logout: hapus file kredensial. |
+| `POST /v1/accounts/:id/login` | Mulai login URL + kode → 202 `{status:"waiting_for_code", url, codeUrl, instructions}`. 409 kalau sudah ada login berjalan. |
+| `POST /v1/accounts/:id/login/code` | Kirim `{code}` (kode atau alamat lengkap halaman antigravity.google) → `succeeded` / `failed`. |
+| `GET /v1/accounts/:id/login`, `DELETE /v1/accounts/:id/login` | Status login; batalkan (proses agy dimatikan). |
+
+Detail dan langkah-langkahnya ada di [Login agy](#login-agy-sekali-per-akun).
 
 ### Sesi: ringkasan route
 
@@ -597,8 +687,8 @@ Untuk sesi dan mesin task ACP, agy diganti dengan [`test/fake-acp.mjs`](test/fak
 
 **Yang belum terbukti** (CI tidak punya akun Google, dan mesin pengembang tidak punya Docker). Hal-hal berikut perlu diverifikasi saat deploy pertama:
 
-1. **`AGY_CLI_FORCE_FILE_TOKEN_STORAGE`** ditemukan sebagai string di binary agy, tetapi tidak ada di dokumentasi. Kalau tidak berfungsi, login di container gagal disimpan karena tidak ada Secret Service/dbus. Jalankan `add-account`, restart container, lalu cek `agy-as <id> models`. Nama/lokasi file token juga belum diketahui. Yang diketahui hanya bahwa state mengikuti `HOME`, dan seluruh `HOME` akun ada di volume.
-2. **Alur login tanpa browser** (URL + kode) diambil dari dokumentasi *Authenticate*. Belum dicoba di dalam container.
+1. **Login sungguhan di Linux/container.** File storage (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE`, file `antigravity-oauth-token`) sudah dibuktikan dengan agy asli **di Windows**: impor login dari keyring, login lewat API (URL + kode, satu login Google sungguhan), prompt sungguhan dijawab akun itu, restart gateway, dan refresh token yang ditulis ulang ke file. Di container, CI hanya membuktikan alurnya dengan agy tiruan (URL keluar, kode salah ditolak, kode benar membuat akun login, file 0600 milik `node`, tidak ada proses tertinggal, login bertahan setelah restart). Login Google sungguhan tidak bisa dijalankan di CI. Perlu dicek saat deploy pertama: `import-login` atau `push-login`, lalu `docker exec <c> agy-as <id> models`.
+2. **Alur login tanpa browser** (`agy acp --login`, URL + kode) sudah dibuktikan langsung di Windows lewat `POST /v1/accounts/:id/login`. Di Linux agy tidak menemukan launcher browser dan mencetak URL yang sama (perilaku dari pesan di binary: "no launcher available"), tetapi belum diamati dengan agy asli di container.
 3. **Email akun** tidak bisa dibaca dari agy secara non-interaktif, jadi email hanya berasal dari argumen `add-account` (`account.json`).
 4. **Workspace trust**: tidak diketahui apakah run headless di folder yang belum di-trust akan dibatasi. Sebagai pencegahan, `add-account` dan gateway menambahkan `/workspace/tasks` ke `trustedWorkspaces` (di mesin pengembang, direktori induk yang di-trust juga berlaku untuk subfolder-nya).
 5. **Exit code/`status` untuk kegagalan selain "belum login"** (kuota, model tidak valid) belum diamati. Gateway menganggap exit ≠ 0 *atau* `status ≠ SUCCESS` sebagai gagal.

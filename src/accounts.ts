@@ -1,9 +1,13 @@
 import { execFile } from 'node:child_process';
-import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ACCOUNT_META = 'account.json';
+export const CREDENTIAL_FILE = 'antigravity-oauth-token';
+
+/** agy's login: the JSON it keeps in the keyring or in CREDENTIAL_FILE. */
+export type AgyCredential = { token: { access_token: string; refresh_token: string; token_type?: string; expiry?: string; expires_in?: number }; auth_method?: string; id_token_email?: string; writer_id?: string };
 
 export type Account = {
   id: string;
@@ -40,7 +44,11 @@ export function secretValues(content: string): string[] {
   const out: string[] = [];
   const add = (v: string) => {
     const t = v.trim();
-    if (t.length >= 12 && !/^(?:true|false|null|\d+(?:\.\d+)?)$/i.test(t) && !/^https?:\/\/\S*$/.test(t)) out.push(t);
+    // Not secrets: flags, numbers, URLs, timestamps and e-mail addresses (the account's own e-mail
+    // must stay visible in GET /v1/accounts; AI output masks e-mails by pattern anyway).
+    if (t.length < 12 || /^(?:true|false|null|\d+(?:\.\d+)?)$/i.test(t) || /^https?:\/\/\S*$/.test(t)) return;
+    if (/^\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:?\d\d)?$/.test(t) || /^[^\s@]{1,64}@[^\s@]{1,255}$/.test(t)) return;
+    out.push(t);
   };
   try {
     const walk = (v: unknown, depth: number): void => {
@@ -120,6 +128,11 @@ export class AccountRegistry {
       XDG_DATA_HOME: path.join(home, '.local', 'share'),
       XDG_STATE_HOME: path.join(home, '.local', 'state'),
     };
+    if (process.platform === 'win32') {
+      // Windows programs keep state under %APPDATA%/%LOCALAPPDATA%, not HOME: keep it per account too.
+      env.APPDATA = path.join(home, 'AppData', 'Roaming');
+      env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+    }
     if (this.opts.forceFileTokenStorage) env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = 'true';
     return env;
   }
@@ -245,6 +258,91 @@ export class AccountRegistry {
       await this.ensureTrusted(ent.name).catch(() => undefined);
     }
     this.accounts = next;
+  }
+
+  /** Creates an account directory (its agy HOME) and records optional e-mail/label. */
+  async create(id: string, meta: { email?: string; label?: string } = {}): Promise<Account> {
+    if (!ACCOUNT_ID_RE.test(id)) throw new AccountError('account id: use a-z, 0-9, "-", "_" (max 32, starting with a letter or digit)', 400, 'invalid_account_id');
+    const home = this.homeOf(id);
+    await mkdir(home, { recursive: true, mode: 0o700 });
+    await this.writeMeta(id, meta);
+    await this.scan();
+    return this.accounts.get(id)!;
+  }
+
+  /** Merges e-mail/label into account.json (id metadata only, never secrets). */
+  async writeMeta(id: string, meta: { email?: string | null; label?: string | null }): Promise<void> {
+    const file = path.join(this.homeOf(id), ACCOUNT_META);
+    let cur: Record<string, unknown> = {};
+    try {
+      cur = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+    } catch {
+      // new account
+    }
+    for (const [k, v] of Object.entries(meta)) if (v !== undefined) cur[k] = v;
+    cur.addedAt ??= new Date().toISOString();
+    const tmp = `${file}.${process.pid}.tmp`;
+    await writeFile(tmp, `${JSON.stringify(cur, null, 2)}\n`, { mode: 0o600 });
+    await rename(tmp, file);
+    const a = this.accounts.get(id);
+    if (a) {
+      if (meta.email !== undefined) a.email = meta.email;
+      if (meta.label !== undefined) a.label = meta.label;
+    }
+  }
+
+  /**
+   * Where agy 1.5.20 keeps its login with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true:
+   * `<HOME>/.gemini/antigravity-cli/antigravity-oauth-token`, holding the same JSON agy otherwise
+   * stores in the OS keyring (service "gemini", account "antigravity"). Found by disassembling
+   * auth.NewCLITokenStorage and confirmed live with `agy models`.
+   */
+  credentialPath(id: string): string {
+    return path.join(this.homeOf(id), '.gemini', 'antigravity-cli', CREDENTIAL_FILE);
+  }
+
+  /** Installs an agy credential for the account (mode 0600), then checks it with `agy models`. */
+  async importCredential(id: string, cred: AgyCredential): Promise<{ loggedIn: boolean; email: string | null }> {
+    if (!this.accounts.get(id)) await this.create(id);
+    const file = this.credentialPath(id);
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.tmp`;
+    await writeFile(tmp, JSON.stringify(cred), { mode: 0o600 });
+    await rename(tmp, file);
+    const email = typeof cred.id_token_email === 'string' && cred.id_token_email.includes('@') ? cred.id_token_email.slice(0, 200) : null;
+    const ok = await this.probeOne(id);
+    if (!ok) {
+      // A credential agy cannot use is not kept.
+      await rm(file, { force: true });
+      return { loggedIn: false, email };
+    }
+    if (email) await this.writeMeta(id, { email });
+    return { loggedIn: true, email };
+  }
+
+  /** Takes the e-mail agy recorded in its credential (id_token_email) into account.json. */
+  async recordEmailFromCredential(id: string): Promise<void> {
+    const c = JSON.parse(await readFile(this.credentialPath(id), 'utf8')) as { id_token_email?: unknown };
+    if (typeof c.id_token_email === 'string' && c.id_token_email.includes('@')) await this.writeMeta(id, { email: c.id_token_email.slice(0, 200) });
+  }
+
+  /** Signs the account out: removes agy's credential file. */
+  async removeCredential(id: string): Promise<boolean> {
+    const file = this.credentialPath(id);
+    const had = await stat(file).then(() => true, () => false);
+    await rm(file, { force: true });
+    this.markLoggedOut(id);
+    return had;
+  }
+
+  /** Checks one account with `agy models`; true only when agy lists models for it. */
+  async probeOne(id: string): Promise<boolean> {
+    const a = this.accounts.get(id);
+    if (!a) return false;
+    const r = await this.opts.exec(['models'], this.envFor(id), 60_000);
+    a.loggedIn = r.code === 0 && /^\S+\t\S/m.test(r.stdout);
+    a.checkedAt = new Date().toISOString();
+    return a.loggedIn;
   }
 
   private async probe(): Promise<void> {

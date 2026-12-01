@@ -201,9 +201,9 @@ describe('HTTP API', () => {
       const body = res.json();
       expect(body.selection).toBe('round-robin');
       expect(body.accounts).toEqual([
-        { id: 'main', email: 'main@example.com', label: null, loggedIn: true, checkedAt: expect.any(String), lastUsedAt: null, running: 0, queued: 0, sessions: 0 },
-        { id: 'off', email: 'off@example.com', label: null, loggedIn: false, checkedAt: expect.any(String), lastUsedAt: null, running: 0, queued: 0, sessions: 0 },
-        { id: 'spare', email: null, label: null, loggedIn: true, checkedAt: expect.any(String), lastUsedAt: null, running: 0, queued: 0, sessions: 0 },
+        { id: 'main', email: 'main@example.com', label: null, loggedIn: true, checkedAt: expect.any(String), lastUsedAt: null, running: 0, queued: 0, sessions: 0, login: null },
+        { id: 'off', email: 'off@example.com', label: null, loggedIn: false, checkedAt: expect.any(String), lastUsedAt: null, running: 0, queued: 0, sessions: 0, login: null },
+        { id: 'spare', email: null, label: null, loggedIn: true, checkedAt: expect.any(String), lastUsedAt: null, running: 0, queued: 0, sessions: 0, login: null },
       ]);
       expect(res.body).not.toMatch(/SECRET|refresh_token|oauth|accounts[\\/]/i);
     });
