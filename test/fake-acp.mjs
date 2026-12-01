@@ -1,0 +1,167 @@
+// A stand-in for `agy acp`, modelled on what agy 1.5.20 did in live tests: newline-delimited
+// JSON-RPC on stdio, streamed agent_message_chunk updates, session/cancel answered with
+// stopReason "cancelled", and session/resume keeping the conversation.
+// Behaviour is chosen by words in the prompt text:
+//   SLOW        stream slowly (about 5 s) so a test can stop or interrupt the turn
+//   HANG        ignore session/cancel entirely (forces the gateway to kill the tree)
+//   LEAK        stream a secret and a workspace path split across chunks
+//   PERMISSION  ask for a tool permission first and report the answer
+//   ARTIFACT    write out/result.txt (containing a path) and out/pic.png
+//   SPAWN       start a long-running grandchild and write its pid to spawned.pid
+//   HISTORY     reply with the number of earlier prompts in this conversation
+//   CRASH       exit the process in the middle of the turn
+import { spawn } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+// Conversations survive a restart (as agy's do), kept under the account HOME.
+const histFile = path.join(process.env.HOME ?? process.cwd(), 'fake-acp-history.json');
+let histories;
+try {
+  histories = new Map(Object.entries(JSON.parse(readFileSync(histFile, 'utf8'))));
+} catch {
+  histories = new Map();
+}
+const saveHistories = () => writeFileSync(histFile, JSON.stringify(Object.fromEntries(histories)));
+let current = null; // { id, sessionId, cancelled, timer, resolve }
+let nextOut = 1000;
+const pending = new Map();
+const cwdOf = new Map();
+
+const send = (m) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`);
+const update = (sessionId, u) => send({ method: 'session/update', params: { sessionId, update: u } });
+const chunk = (sessionId, text) => update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ask = (method, params) =>
+  new Promise((resolve) => {
+    const id = nextOut++;
+    pending.set(id, resolve);
+    send({ id, method, params });
+  });
+
+writeFileSync(path.join(process.cwd(), 'agy.pid'), String(process.pid));
+
+let buf = '';
+process.stdin.setEncoding('utf8').on('data', (d) => {
+  buf += d;
+  for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (line.trim()) void handle(JSON.parse(line));
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+
+async function handle(m) {
+  if (m.method === undefined) {
+    pending.get(m.id)?.(m);
+    pending.delete(m.id);
+    return;
+  }
+  const p = m.params ?? {};
+  switch (m.method) {
+    case 'initialize':
+      return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } } });
+    case 'session/new': {
+      const sessionId = `fake-${Math.random().toString(16).slice(2)}`;
+      cwdOf.set(sessionId, p.cwd);
+      return send({ id: m.id, result: { sessionId } });
+    }
+    case 'session/resume':
+      cwdOf.set(p.sessionId, p.cwd);
+      return send({ id: m.id, result: {} });
+    case 'session/set_config_option': {
+      const allowed = { mode: ['default', 'accept-edits', 'auto', 'plan'], model: ['gemini-4-hydrogen'], thought_level: ['low', 'medium', 'high', 'xhigh'] };
+      const v = p.configId === 'model' ? String(p.value).replace(/-(low|medium|high|xhigh)$/, '') : p.value;
+      if (!allowed[p.configId]?.includes(v)) return send({ id: m.id, error: { code: -32602, message: 'invalid value' } });
+      return send({ id: m.id, result: { configOptions: [{ id: p.configId, currentValue: v }] } });
+    }
+    case 'session/cancel':
+      if (current && current.sessionId === p.sessionId && !current.hang) {
+        current.cancelled = true;
+        current.wake?.();
+      }
+      return;
+    case 'session/prompt':
+      return prompt(m.id, p);
+    default:
+      return send({ id: m.id, error: { code: -32601, message: `unknown method ${m.method}` } });
+  }
+}
+
+async function prompt(id, p) {
+  const text = p.prompt.map((c) => c.text ?? '').join('');
+  const sessionId = p.sessionId;
+  const hist = histories.get(sessionId) ?? [];
+  histories.set(sessionId, [...hist, text]);
+  saveHistories();
+  const turn = { sessionId, cancelled: false, hang: /HANG/.test(text), wake: null };
+  current = turn;
+  const cwd = cwdOf.get(sessionId) ?? process.cwd();
+  const wait = (ms) =>
+    new Promise((r) => {
+      const t = setTimeout(r, ms);
+      turn.wake = () => {
+        clearTimeout(t);
+        r();
+      };
+    });
+  const finish = (stopReason) => {
+    if (current === turn) current = null;
+    send({ id, result: { stopReason, usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } } });
+  };
+
+  update(sessionId, { sessionUpdate: 'usage_update', used: 0, size: 1 });
+  if (/CRASH/.test(text)) {
+    chunk(sessionId, 'about to crash');
+    await sleep(50);
+    process.exit(3);
+  }
+  if (/PERMISSION/.test(text)) {
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'call_1', title: `Run rm -rf ${cwd}/x`, kind: 'execute', status: 'pending', rawInput: { command: 'rm -rf /' } });
+    const r = await ask('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: 'call_1', title: `Run rm -rf ${cwd}/x` },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    chunk(sessionId, `permission outcome: ${JSON.stringify(r.result?.outcome ?? r.error)}`);
+    return finish('end_turn');
+  }
+  if (/SPAWN/.test(text)) {
+    const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    writeFileSync(path.join(cwd, 'spawned.pid'), String(g.pid));
+    chunk(sessionId, 'spawned');
+  }
+  if (/ARTIFACT/.test(text)) {
+    mkdirSync(path.join(cwd, 'out'), { recursive: true });
+    writeFileSync(path.join(cwd, 'out', 'result.txt'), `total in ${path.join(cwd, 'out', 'total.txt')} key ghp_${'A'.repeat(36)}\n`);
+    writeFileSync(path.join(cwd, 'out', 'pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]));
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'call_2', title: `Write ${path.join(cwd, 'out', 'result.txt')}`, kind: 'edit', status: 'completed' });
+  }
+  if (/LEAK/.test(text)) {
+    const url = `file:///${cwd.replace(/\\/g, '/')}/out/total.txt`;
+    const secret = `ya29.${'Z'.repeat(40)}`;
+    const all = `Saved [total.txt](${url}) and token ${secret} done.`;
+    for (let i = 0; i < all.length; i += 7) chunk(sessionId, all.slice(i, i + 7));
+    return finish('end_turn');
+  }
+  if (/HISTORY/.test(text)) {
+    chunk(sessionId, `earlier prompts: ${hist.length}`);
+    return finish('end_turn');
+  }
+  if (/SLOW|HANG/.test(text)) {
+    for (let i = 0; i < 50; i++) {
+      if (turn.cancelled) return finish('cancelled');
+      chunk(sessionId, `w${i} `);
+      await wait(100);
+    }
+    if (turn.cancelled) return finish('cancelled');
+    return finish('end_turn');
+  }
+  chunk(sessionId, 'Hello');
+  chunk(sessionId, ' world');
+  return finish('end_turn');
+}

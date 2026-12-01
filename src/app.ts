@@ -1,24 +1,42 @@
-import { createReadStream } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import multipart from '@fastify/multipart';
+import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import type { WebSocket } from 'ws';
 import { z } from 'zod';
 import { AccountError, type AccountRegistry } from './accounts.js';
+import { ArtifactError, readArtifact } from './artifacts.js';
 import { RateLimiter, TokenAuth } from './auth.js';
 import type { Config } from './config.js';
-import { FileRejected, resolveInside, sanitizeFilename, uniqueName, validateInputFile, type ArtifactInfo } from './files.js';
+import { EVENT_VERSION, type SessionEvent } from './events.js';
+import { FileRejected, sanitizeFilename, uniqueName, validateInputFile } from './files.js';
+import type { Redactor } from './redact.js';
+import { SessionError, SessionManager, type Session } from './sessions.js';
 import { isTaskId, QueueFullError, TaskManager, type InputFile, type TaskRecord } from './tasks.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
     ownerId: string;
+    /** GET /v1/accounts only: e-mail addresses stay in the response. */
+    keepEmails?: boolean;
   }
 }
 
-export type AppDeps = { cfg: Config; tasks: TaskManager; accounts: AccountRegistry };
+export type AppDeps = { cfg: Config; tasks: TaskManager; accounts: AccountRegistry; sessions?: SessionManager };
 
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+/** Links the gateway builds itself; artifact names in them were already redacted (or aliased). */
+const OWN_LINK = new RegExp(`^/v1/(?:tasks|sessions)/${UUID}(?:/(?:events|ws|messages|stop|artifacts/([^\\s?#]*)))?$`);
+const QUERY_SECRET = /^(?:token|access_token|auth|authorization|api_key|apikey|key|bearer)$/i;
+
 const boolish = z.preprocess((v) => (typeof v === 'string' ? ['1', 'true', 'yes', 'on'].includes(v.toLowerCase()) : v), z.boolean());
+const effort = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
+const jsonFiles = (cfg: Config) =>
+  z
+    .array(z.object({ name: z.string().min(1).max(255), mime: z.string().max(200).optional(), contentBase64: z.string().min(1) }))
+    .max(cfg.maxFiles)
+    .optional();
+const onBusy = z.enum(['queue', 'interrupt'], { message: 'onBusy must be "queue" or "interrupt" (mid-turn steer is not supported by agy, see README)' });
 
 function taskSchema(cfg: Config) {
   return z
@@ -26,35 +44,80 @@ function taskSchema(cfg: Config) {
       prompt: z.string().trim().min(1, 'prompt is required').max(cfg.maxPromptChars),
       model: z.string().regex(MODEL_RE, 'invalid model id').optional(),
       tier: z.string().regex(/^[a-z0-9-]{1,32}$/, 'invalid tier').optional(),
-      effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+      effort: effort.optional(),
       timeoutSec: z.coerce.number().int().min(5).max(cfg.maxTimeoutSec).optional(),
       mode: z.enum(['sync', 'async']).default('async'),
       account: z.string().trim().min(1).max(200).optional(),
       inlineArtifacts: boolish.default(false),
-      files: z
-        .array(
-          z.object({
-            name: z.string().min(1).max(255),
-            mime: z.string().max(200).optional(),
-            contentBase64: z.string().min(1),
-          }),
-        )
-        .max(cfg.maxFiles)
-        .optional(),
+      files: jsonFiles(cfg),
     })
     .refine((b) => !(b.model && b.tier), { message: 'use either model or tier, not both' });
 }
+
+function sessionSchema(cfg: Config) {
+  return z
+    .object({
+      model: z.string().regex(MODEL_RE, 'invalid model id').optional(),
+      tier: z.string().regex(/^[a-z0-9-]{1,32}$/, 'invalid tier').optional(),
+      effort: effort.optional(),
+      account: z.string().trim().min(1).max(200).optional(),
+      /** Optional first message. */
+      text: z.string().trim().min(1).max(cfg.maxPromptChars).optional(),
+      timeoutSec: z.coerce.number().int().min(5).max(cfg.maxTimeoutSec).optional(),
+      files: jsonFiles(cfg),
+    })
+    .refine((b) => !(b.model && b.tier), { message: 'use either model or tier, not both' });
+}
+
+function messageSchema(cfg: Config) {
+  return z.object({
+    text: z.string().trim().min(1, 'text is required').max(cfg.maxPromptChars),
+    onBusy: onBusy.default('queue'),
+    timeoutSec: z.coerce.number().int().min(5).max(cfg.maxTimeoutSec).optional(),
+    files: jsonFiles(cfg),
+  });
+}
+
+const wsCommand = (cfg: Config) =>
+  z.discriminatedUnion('type', [
+    z.object({ type: z.literal('message'), requestId: z.string().max(100).optional(), text: z.string().trim().min(1).max(cfg.maxPromptChars), onBusy: onBusy.default('queue'), timeoutSec: z.number().int().min(5).max(cfg.maxTimeoutSec).optional() }),
+    z.object({ type: z.literal('stop'), requestId: z.string().max(100).optional(), clearQueue: z.boolean().default(false) }),
+    z.object({ type: z.literal('ping'), requestId: z.string().max(100).optional() }),
+  ]);
 
 class BadRequest extends Error {}
 
 type RawUpload = { name: string; mime: string | undefined; data: Buffer };
 
-export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<FastifyInstance> {
+export async function buildApp({ cfg, tasks, accounts, sessions: given }: AppDeps): Promise<FastifyInstance> {
+  const redactor = tasks.redactor;
+  const sessions = given ?? new SessionManager({ cfg, accounts, redactor, slots: tasks.slots });
+  if (!given) {
+    await sessions.init();
+    sessions.start();
+  }
+
+  const scrub = (v: unknown) => (typeof v === 'string' ? redactor.redact(v) : v && typeof v === 'object' && !(v instanceof Error) ? redactor.deep(v) : v);
   const app = Fastify({
     logger:
       cfg.logLevel === 'silent'
         ? false
-        : { level: cfg.logLevel, redact: { paths: ['req.headers.authorization', 'req.headers.cookie'], censor: '[redacted]' } },
+        : {
+            level: cfg.logLevel,
+            redact: { paths: ['req.headers.authorization', 'req.headers.cookie'], censor: '[redacted]' },
+            serializers: {
+              // The route pattern only: the raw URL could carry a query string a client should not have sent.
+              req: (r: FastifyRequest) => ({ method: r.method, route: r.routeOptions?.url ?? 'unmatched', reqId: r.id }),
+              // No stack: it holds absolute paths of the gateway's own files.
+              err: (e: Error & { code?: unknown }) => ({ ...redactor.deep({ type: e.name, message: e.message, code: typeof e.code === 'string' ? e.code : undefined }), stack: '' }),
+            },
+            // Every log line passes the redactor as well.
+            hooks: {
+              logMethod(args, method) {
+                return method.apply(this, args.map(scrub) as Parameters<typeof method>);
+              },
+            },
+          },
     bodyLimit: Math.ceil(cfg.maxRequestBytes * 1.37) + cfg.maxPromptChars * 4 + 64 * 1024,
     trustProxy: false,
   });
@@ -63,8 +126,14 @@ export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<Fasti
   const limiter = new RateLimiter(cfg.rateLimitPerMin);
   const pruneTimer = setInterval(() => limiter.prune(), 60_000);
   pruneTimer.unref();
-  app.addHook('onClose', async () => clearInterval(pruneTimer));
+  app.addHook('onClose', async () => {
+    clearInterval(pruneTimer);
+    if (!given) await sessions.close();
+  });
   const schema = taskSchema(cfg);
+  const sSchema = sessionSchema(cfg);
+  const mSchema = messageSchema(cfg);
+  const wsSchema = wsCommand(cfg);
 
   await app.register(multipart, {
     limits: {
@@ -75,12 +144,39 @@ export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<Fasti
       parts: cfg.maxFiles + 20,
     },
   });
+  await app.register(websocket, { options: { maxPayload: cfg.wsMaxMessageBytes } });
+
+  // Safety net: every JSON response goes through the redactor, whatever route produced it.
+  const safeLink = (s: string) => {
+    const m = OWN_LINK.exec(s);
+    if (!m) return false;
+    if (m[1] === undefined) return true;
+    let name: string;
+    try {
+      name = decodeURIComponent(m[1]);
+    } catch {
+      return false;
+    }
+    return name.split('/').every((seg) => redactor.redact(seg) === seg);
+  };
+  app.addHook('onSend', async (req, reply, payload) => {
+    if (typeof payload !== 'string' || !String(reply.getHeader('content-type') ?? '').includes('application/json')) return payload;
+    let body: unknown;
+    try {
+      body = JSON.parse(payload);
+    } catch {
+      return redactor.redact(payload);
+    }
+    return JSON.stringify(redactor.deep(body, { keepEmails: req.keepEmails === true, safe: safeLink }));
+  });
 
   app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, req, reply) => {
     if (err instanceof z.ZodError) {
       return reply.code(400).send({ error: 'invalid_request', issues: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })) });
     }
     if (err instanceof AccountError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
+    if (err instanceof SessionError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
+    if (err instanceof ArtifactError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
     if (err instanceof BadRequest) return reply.code(400).send({ error: 'invalid_request', message: err.message });
     if (err instanceof FileRejected) return reply.code(err.statusCode).send({ error: 'file_rejected', message: err.message });
     if (err instanceof QueueFullError) return reply.code(503).header('retry-after', '30').send({ error: 'queue_full', message: err.message });
@@ -100,12 +196,19 @@ export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<Fasti
       agy: accounts.agyInfo(),
       accounts: { total: list.length, loggedIn: list.filter((a) => a.loggedIn === true).length },
       queue: tasks.stats(),
+      sessions: sessions.stats(),
     };
   });
 
   // ---- authenticated ----
   app.register(async (v1) => {
     v1.addHook('onRequest', async (req, reply) => {
+      // Tokens go in the Authorization header only. One sent in the URL ends up in proxy and
+      // access logs, so the request is refused even if a valid header is present too.
+      const q = req.query as Record<string, unknown> | undefined;
+      if (q && Object.keys(q).some((k) => QUERY_SECRET.test(k))) {
+        return reply.code(400).send({ error: 'token_in_query', message: 'send the token in the Authorization header, never in the URL' });
+      }
       const ownerId = auth.verify(req.headers.authorization);
       const retry = limiter.hit(ownerId ?? `ip:${req.ip}`);
       if (retry > 0) return reply.code(429).header('retry-after', String(retry)).send({ error: 'rate_limited' });
@@ -114,10 +217,9 @@ export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<Fasti
     });
 
     v1.post('/tasks', async (req, reply) => {
-      const { fields, uploads } = await readTaskRequest(req, cfg);
+      const { fields, uploads } = await readRequest(req, cfg);
       const body = schema.parse(fields);
-      const allUploads = [...uploads, ...(body.files ?? []).map(decodeJsonFile)];
-      const files = prepareFiles(allUploads, cfg);
+      const files = prepareFiles([...uploads, ...(body.files ?? []).map(decodeJsonFile)], cfg);
       const model = resolveModel(body.model, body.tier, cfg);
 
       const rec = await tasks.create({
@@ -134,12 +236,13 @@ export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<Fasti
 
       if (body.mode === 'sync') {
         await tasks.wait(rec.id);
-        return reply.code(200).send(await view(tasks, rec, body.inlineArtifacts, cfg));
+        return reply.code(200).send(await taskView(tasks, rec, body.inlineArtifacts, cfg));
       }
-      return reply.code(202).header('location', `/v1/tasks/${rec.id}`).send(await view(tasks, rec, false, cfg));
+      return reply.code(202).header('location', `/v1/tasks/${rec.id}`).send(await taskView(tasks, rec, false, cfg));
     });
 
     v1.get<{ Querystring: { refresh?: string } }>('/accounts', async (req) => {
+      req.keepEmails = true;
       const refresh = boolish.safeParse(req.query.refresh ?? false);
       if (refresh.success && refresh.data) await accounts.refresh();
       // Explicit field list: never spread account objects into responses.
@@ -154,6 +257,7 @@ export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<Fasti
           checkedAt: a.checkedAt,
           lastUsedAt: a.lastUsedAt,
           ...tasks.accountLoad(a.id),
+          sessions: sessions.countOn(a.id),
         })),
       };
     });
@@ -162,25 +266,13 @@ export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<Fasti
       const rec = findTask(tasks, req.params.id, req.ownerId);
       if (!rec) return notFound(reply);
       const inline = boolish.safeParse(req.query.inline ?? false);
-      return view(tasks, rec, inline.success && inline.data, cfg);
+      return taskView(tasks, rec, inline.success && inline.data, cfg);
     });
 
     v1.get<{ Params: { id: string; '*': string } }>('/tasks/:id/artifacts/*', async (req, reply) => {
       const rec = findTask(tasks, req.params.id, req.ownerId);
       if (!rec) return notFound(reply);
-      const name = req.params['*'];
-      const file = await resolveInside(tasks.outDir(rec.id), name);
-      if (!file) return notFound(reply);
-      const info = (await tasks.artifacts(rec.id)).find((a) => a.name === name);
-      if (!info) return notFound(reply);
-      const filename = name.split('/').pop()!;
-      return reply
-        .header('content-type', info.mime)
-        .header('content-length', String(info.size))
-        .header('content-disposition', `attachment; filename="${sanitizeFilename(filename)}"`)
-        .header('x-content-type-options', 'nosniff')
-        .header('content-security-policy', "default-src 'none'; sandbox")
-        .send(createReadStream(file));
+      return sendArtifact(reply, redactor, tasks.outDir(rec.id), req.params['*'], cfg);
     });
 
     v1.delete<{ Params: { id: string }; Querystring: { keepFiles?: string } }>('/tasks/:id', async (req, reply) => {
@@ -196,10 +288,202 @@ export async function buildApp({ cfg, tasks, accounts }: AppDeps): Promise<Fasti
       req.log.info({ taskId: rec.id, owner: req.ownerId }, 'task deleted');
       return { id: rec.id, cancelled: wasActive, deleted: true };
     });
+
+    // ---- sessions ----
+    const findSession = (req: FastifyRequest<{ Params: { id: string } }>) => (isTaskId(req.params.id) ? sessions.get(req.params.id, req.ownerId) : undefined);
+
+    v1.post('/sessions', async (req, reply) => {
+      const { fields, uploads } = await readRequest(req, cfg);
+      const body = sSchema.parse(fields);
+      const files = prepareFiles([...uploads, ...(body.files ?? []).map(decodeJsonFile)], cfg);
+      if (files.length > 0 && !body.text) throw new BadRequest('files need a first message ("text")');
+      const s = await sessions.create({ ownerId: req.ownerId, account: body.account, model: resolveModel(body.model, body.tier, cfg), effort: body.effort });
+      req.log.info({ sessionId: s.id, owner: req.ownerId, account: s.account }, 'session created');
+      const first = body.text ? await s.send(body.text, files, 'queue', body.timeoutSec) : null;
+      return reply.code(201).header('location', s.base).send({ ...s.view(), firstMessage: first, links: links(s) });
+    });
+
+    v1.get('/sessions', async (req) => ({ sessions: sessions.list(req.ownerId).map((s) => s.view()) }));
+
+    v1.get<{ Params: { id: string } }>('/sessions/:id', async (req, reply) => {
+      const s = findSession(req);
+      if (!s) return notFound(reply);
+      return { ...s.view(), artifacts: await s.artifacts(), links: links(s) };
+    });
+
+    v1.delete<{ Params: { id: string } }>('/sessions/:id', async (req, reply) => {
+      const s = findSession(req);
+      if (!s) return notFound(reply);
+      await s.close('closed_by_client');
+      req.log.info({ sessionId: s.id, owner: req.ownerId }, 'session closed');
+      return { id: s.id, closed: true };
+    });
+
+    v1.post<{ Params: { id: string } }>('/sessions/:id/messages', async (req, reply) => {
+      const s = findSession(req);
+      if (!s) return notFound(reply);
+      const { fields, uploads } = await readRequest(req, cfg);
+      const body = mSchema.parse(fields);
+      const files = prepareFiles([...uploads, ...(body.files ?? []).map(decodeJsonFile)], cfg);
+      return reply.code(202).send(await s.send(body.text, files, body.onBusy, body.timeoutSec));
+    });
+
+    v1.post<{ Params: { id: string }; Body: unknown }>('/sessions/:id/stop', async (req, reply) => {
+      const s = findSession(req);
+      if (!s) return notFound(reply);
+      const b = z.object({ clearQueue: boolish.default(false) }).parse(req.body ?? {});
+      return s.stop(b.clearQueue);
+    });
+
+    v1.get<{ Params: { id: string; '*': string } }>('/sessions/:id/artifacts/*', async (req, reply) => {
+      const s = findSession(req);
+      if (!s) return notFound(reply);
+      return sendArtifact(reply, redactor, s.outDir, req.params['*'], cfg);
+    });
+
+    // Server-Sent Events, for callers that cannot use WebSocket. Send messages with POST .../messages.
+    v1.get<{ Params: { id: string }; Querystring: { after?: string } }>('/sessions/:id/events', async (req, reply) => {
+      const s = findSession(req);
+      if (!s) return notFound(reply);
+      if (!originAllowed(req, cfg)) return reply.code(403).send({ error: 'origin_not_allowed' });
+      const after = lastEventId(req);
+      reply.hijack();
+      const res = reply.raw;
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'x-accel-buffering': 'no', connection: 'keep-alive' });
+      res.write(`retry: 2000\n\n`);
+      let closed = false;
+      const end = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(beat);
+        detach();
+        res.end();
+      };
+      const write = (ev: SessionEvent | Control) => {
+        if (closed) return;
+        const id = 'id' in ev && typeof ev.id === 'number' ? `id: ${ev.id}\n` : '';
+        res.write(`${id}event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+        // Slow consumer: drop the stream; the client resumes with Last-Event-ID.
+        if (res.writableLength > cfg.streamMaxBufferedBytes) end();
+        if (ev.type === 'status' && (ev.data as { state?: string }).state === 'closed') end();
+      };
+      const detach = replayAndFollow(s, after, write);
+      const beat = setInterval(() => res.write(': ping\n\n'), cfg.wsHeartbeatMs);
+      beat.unref();
+      req.raw.on('close', end);
+      if (s.closed) end();
+    });
+
+    // WebSocket: send messages, stop turns and receive the same events as SSE, on one connection.
+    // Checked before the upgrade, so a refused client gets a plain HTTP status.
+    const wsGuard = async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+      if (!findSession(req)) return notFound(reply);
+      if (!originAllowed(req, cfg)) return reply.code(403).send({ error: 'origin_not_allowed' });
+    };
+    v1.get<{ Params: { id: string }; Querystring: { after?: string } }>('/sessions/:id/ws', { websocket: true, preHandler: wsGuard }, (socket: WebSocket, req) => {
+      const s = findSession(req);
+      if (!s) {
+        socket.close(4404, 'not found');
+        return;
+      }
+      let alive = true;
+      let closed = false;
+      const send = (ev: SessionEvent | Control) => {
+        if (closed) return;
+        socket.send(JSON.stringify(ev));
+        if (socket.bufferedAmount > cfg.streamMaxBufferedBytes) {
+          closed = true;
+          socket.close(1013, 'slow consumer: reconnect with ?after=<last id>');
+        }
+        if (ev.type === 'status' && (ev.data as { state?: string }).state === 'closed') {
+          closed = true;
+          socket.close(1000, 'session closed');
+        }
+      };
+      const reply = (requestId: string | undefined, ok: boolean, body: object) =>
+        send({ v: EVENT_VERSION, type: 'reply', requestId: requestId ?? null, ok, ...(ok ? { result: body } : { error: body }) });
+      const detach = replayAndFollow(s, lastEventId(req), send);
+      const beat = setInterval(() => {
+        if (!alive) return socket.terminate();
+        alive = false;
+        socket.ping();
+      }, cfg.wsHeartbeatMs);
+      socket.on('pong', () => (alive = true));
+      socket.on('close', () => {
+        closed = true;
+        clearInterval(beat);
+        detach();
+      });
+      socket.on('message', (raw, isBinary) => {
+        alive = true;
+        void (async () => {
+          let cmd: z.infer<typeof wsSchema>;
+          let rid: string | undefined;
+          try {
+            if (isBinary) throw new BadRequest('binary frames are not accepted');
+            const json = JSON.parse(String(raw)) as { requestId?: unknown };
+            if (typeof json?.requestId === 'string') rid = json.requestId.slice(0, 100);
+            cmd = wsSchema.parse(json);
+          } catch (err) {
+            return reply(rid, false, { code: 'invalid_request', message: err instanceof z.ZodError ? err.issues.map((i) => i.message).join('; ') : 'expected a JSON command' });
+          }
+          if (limiter.hit(req.ownerId) > 0) return reply(cmd.requestId, false, { code: 'rate_limited', message: 'too many requests' });
+          try {
+            if (cmd.type === 'ping') return reply(cmd.requestId, true, { pong: true, lastEventId: s.events.lastId });
+            if (cmd.type === 'stop') return reply(cmd.requestId, true, s.stop(cmd.clearQueue));
+            return reply(cmd.requestId, true, await s.send(cmd.text, [], cmd.onBusy, cmd.timeoutSec));
+          } catch (err) {
+            const e = err as { code?: unknown; message: string };
+            return reply(cmd.requestId, false, { code: typeof e.code === 'string' ? e.code : 'error', message: redactor.redact(e.message) });
+          }
+        })();
+      });
+      if (s.closed) send({ v: EVENT_VERSION, type: 'reply', requestId: null, ok: false, error: { code: 'session_closed', message: 'session is closed' } });
+    });
   }, { prefix: '/v1' });
 
   return app;
 }
+
+/** Frames that are not part of the session's event log (no id). */
+type Control = { v: number; type: 'reply' | 'gap'; [k: string]: unknown };
+
+/** Sends buffered events after `after`, then live ones. Synchronous, so nothing can slip between. */
+function replayAndFollow(s: Session, after: number | null, send: (ev: SessionEvent | Control) => void): () => void {
+  let last = after ?? 0;
+  if (after !== null) {
+    const { events, gap } = s.events.since(after);
+    if (gap) send({ v: EVENT_VERSION, type: 'gap', requestedAfter: after, oldestId: s.events.oldestId, lastId: s.events.lastId });
+    for (const ev of events) {
+      send(ev);
+      last = ev.id;
+    }
+  } else {
+    last = s.events.lastId;
+  }
+  return s.attach((ev) => {
+    if (ev.id > last) {
+      last = ev.id;
+      send(ev);
+    }
+  });
+}
+
+function lastEventId(req: FastifyRequest<{ Querystring: { after?: string } }>): number | null {
+  const raw = (req.headers['last-event-id'] as string | undefined) ?? req.query.after;
+  if (raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+/** Server-to-server callers send no Origin. A browser does; it must be on WS_ALLOWED_ORIGINS. */
+function originAllowed(req: FastifyRequest, cfg: Config): boolean {
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  return cfg.wsAllowedOrigins.includes(origin.toLowerCase());
+}
+
+const links = (s: Session) => ({ self: s.base, events: `${s.base}/events`, ws: `${s.base}/ws`, messages: `${s.base}/messages`, stop: `${s.base}/stop` });
 
 function notFound(reply: FastifyReply) {
   return reply.code(404).send({ error: 'not_found' });
@@ -209,7 +493,19 @@ function findTask(tasks: TaskManager, id: string, ownerId: string): TaskRecord |
   return isTaskId(id) ? tasks.get(id, ownerId) : undefined;
 }
 
-async function readTaskRequest(req: FastifyRequest, cfg: Config): Promise<{ fields: Record<string, unknown>; uploads: RawUpload[] }> {
+async function sendArtifact(reply: FastifyReply, redactor: Redactor, outDir: string, ref: string, cfg: Config) {
+  const a = await readArtifact(redactor, outDir, ref, { maxBytes: cfg.artifactMaxBytes, maxTextBytes: cfg.artifactMaxTextBytes });
+  if (!a) return notFound(reply);
+  return reply
+    .header('content-type', a.mime)
+    .header('content-length', String(a.data.length))
+    .header('content-disposition', `attachment; filename="${a.filename}"`)
+    .header('x-content-type-options', 'nosniff')
+    .header('content-security-policy', "default-src 'none'; sandbox")
+    .send(a.data);
+}
+
+async function readRequest(req: FastifyRequest, cfg: Config): Promise<{ fields: Record<string, unknown>; uploads: RawUpload[] }> {
   if (!req.isMultipart()) {
     if (typeof req.body !== 'object' || req.body === null) throw new BadRequest('expected a JSON object or multipart/form-data');
     return { fields: req.body as Record<string, unknown>, uploads: [] };
@@ -268,21 +564,18 @@ function resolveModel(model: string | undefined, tier: string | undefined, cfg: 
   return model;
 }
 
-async function view(tasks: TaskManager, rec: TaskRecord, inline: boolean, cfg: Config) {
+async function taskView(tasks: TaskManager, rec: TaskRecord, inline: boolean, cfg: Config) {
   const finished = rec.status !== 'queued' && rec.status !== 'running';
-  const list: (ArtifactInfo & { url: string; base64?: string })[] = [];
+  const list = await tasks.artifacts(rec.id);
   let budget = cfg.inlineArtifactMaxBytes;
-  for (const a of await tasks.artifacts(rec.id)) {
-    const url = `/v1/tasks/${rec.id}/artifacts/${a.name.split('/').map(encodeURIComponent).join('/')}`;
-    const item: ArtifactInfo & { url: string; base64?: string } = { ...a, url };
-    if (inline && finished && a.size <= budget) {
-      const file = await resolveInside(tasks.outDir(rec.id), a.name);
-      if (file) {
-        item.base64 = (await readFile(file)).toString('base64');
-        budget -= a.size;
-      }
+  if (inline && finished) {
+    for (const a of list) {
+      if (a.size > budget) continue;
+      const got = await readArtifact(tasks.redactor, tasks.outDir(rec.id), a.ref, { maxBytes: budget, maxTextBytes: cfg.artifactMaxTextBytes }).catch(() => null);
+      if (!got) continue;
+      a.base64 = got.data.toString('base64');
+      budget -= got.data.length;
     }
-    list.push(item);
   }
   const { ownerId: _owner, ...pub } = rec;
   return { ...pub, artifacts: list };

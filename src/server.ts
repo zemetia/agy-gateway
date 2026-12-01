@@ -1,37 +1,51 @@
 import path from 'node:path';
 import { AccountRegistry, defaultExec } from './accounts.js';
 import { buildApp } from './app.js';
-import { loadConfig } from './config.js';
+import { createRedactor, loadConfig } from './config.js';
 import { spawnRunner } from './runner.js';
+import { SessionManager } from './sessions.js';
+import { Slots } from './slots.js';
 import { TaskManager } from './tasks.js';
 
 async function main() {
   const cfg = loadConfig();
+  const redactor = createRedactor(cfg);
   const accounts = new AccountRegistry({
     accountsDir: cfg.accountsDir,
-    trustedDir: path.join(cfg.workspaceDir, 'tasks'),
+    trustedDir: [path.join(cfg.workspaceDir, 'tasks'), path.join(cfg.workspaceDir, 'sessions')],
     forceFileTokenStorage: cfg.forceFileTokenStorage,
     exec: defaultExec(cfg.agyBin),
     refreshIntervalMs: cfg.healthCheckIntervalMs,
   });
   await accounts.scan();
+  await accounts.syncSecrets(redactor);
   let app: Awaited<ReturnType<typeof buildApp>> | undefined;
   const log = {
     info: (o: object, msg: string) => app?.log.info(o, msg),
     warn: (o: object, msg: string) => app?.log.warn(o, msg),
   };
-  const tasks = new TaskManager(cfg, spawnRunner(cfg.agyBin, [], cfg.killGraceMs), accounts, log);
+  // One set of concurrency slots for tasks and session turns together.
+  const slots = new Slots(cfg.maxConcurrency, cfg.maxConcurrencyPerAccount);
+  const tasks = new TaskManager(cfg, spawnRunner(cfg.agyBin, [], cfg.killGraceMs), accounts, log, { slots, redactor });
   await tasks.init();
-  app = await buildApp({ cfg, tasks, accounts });
+  const sessions = new SessionManager({ cfg, accounts, redactor, slots });
+  await sessions.init();
+  sessions.start();
+  app = await buildApp({ cfg, tasks, accounts, sessions });
 
   await tasks.cleanup();
   tasks.startCleanup();
   if (cfg.healthCheck) accounts.start();
+  const secretsTimer = setInterval(() => void accounts.syncSecrets(redactor).catch(() => undefined), 60_000);
+  secretsTimer.unref();
 
   const shutdown = async (signal: string) => {
     app?.log.info({ signal }, 'shutting down');
     accounts.stop();
+    clearInterval(secretsTimer);
     await app?.close();
+    // Sessions first: every agy process tree is killed before the process exits.
+    await sessions.close();
     await tasks.close();
     process.exit(0);
   };
@@ -40,7 +54,7 @@ async function main() {
 
   await app.listen({ host: cfg.host, port: cfg.port });
   app.log.info(
-    { tokens: cfg.tokens.length, accounts: accounts.list().length, concurrency: cfg.maxConcurrency, workspace: cfg.workspaceDir },
+    { tokens: cfg.tokens.length, accounts: accounts.list().length, concurrency: cfg.maxConcurrency, maxSessions: cfg.maxSessions },
     'agy-gateway ready',
   );
 }
