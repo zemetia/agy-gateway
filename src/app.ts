@@ -21,7 +21,7 @@ declare module 'fastify' {
   }
 }
 
-export type AppDeps = { cfg: Config; tasks: TaskManager; accounts: AccountRegistry; sessions?: SessionManager };
+export type AppDeps = { cfg: Config; tasks: TaskManager; accounts: AccountRegistry; sessions?: SessionManager; logStream?: NodeJS.WritableStream };
 
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
@@ -89,7 +89,7 @@ class BadRequest extends Error {}
 
 type RawUpload = { name: string; mime: string | undefined; data: Buffer };
 
-export async function buildApp({ cfg, tasks, accounts, sessions: given }: AppDeps): Promise<FastifyInstance> {
+export async function buildApp({ cfg, tasks, accounts, sessions: given, logStream }: AppDeps): Promise<FastifyInstance> {
   const redactor = tasks.redactor;
   const sessions = given ?? new SessionManager({ cfg, accounts, redactor, slots: tasks.slots });
   if (!given) {
@@ -97,13 +97,25 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given }: AppDep
     sessions.start();
   }
 
-  const scrub = (v: unknown) => (typeof v === 'string' ? redactor.redact(v) : v && typeof v === 'object' && !(v instanceof Error) ? redactor.deep(v) : v);
+  // Log arguments: strings and plain data are redacted; framework objects (request, reply, errors)
+  // are left to the serializers below, which reduce them to a few safe fields. Walking them here
+  // would mean walking the whole server object graph on every request.
+  const plain = (v: unknown): v is object => v !== null && typeof v === 'object' && (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+  const scrub = (v: unknown, depth = 0): unknown => {
+    if (typeof v === 'string') return redactor.redact(v);
+    if (!plain(v) || depth > 8) return v;
+    if (Array.isArray(v)) return v.map((x) => scrub(x, depth + 1));
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, typeof x === 'string' && /secret|passw|token|credential|authorization|cookie/i.test(k) ? '[REDACTED]' : scrub(x, depth + 1)]));
+  };
   const app = Fastify({
     logger:
       cfg.logLevel === 'silent'
         ? false
         : {
             level: cfg.logLevel,
+            // No hostname in log lines.
+            base: { pid: process.pid },
+            ...(logStream ? { stream: logStream } : {}),
             redact: { paths: ['req.headers.authorization', 'req.headers.cookie'], censor: '[redacted]' },
             serializers: {
               // The route pattern only: the raw URL could carry a query string a client should not have sent.
@@ -114,7 +126,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given }: AppDep
             // Every log line passes the redactor as well.
             hooks: {
               logMethod(args, method) {
-                return method.apply(this, args.map(scrub) as Parameters<typeof method>);
+                return method.apply(this, args.map((a) => scrub(a)) as Parameters<typeof method>);
               },
             },
           },
@@ -145,6 +157,15 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given }: AppDep
     },
   });
   await app.register(websocket, { options: { maxPayload: cfg.wsMaxMessageBytes } });
+  // Many clients send "content-type: application/json" on DELETE/POST without a body: treat as {}.
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
+    if (typeof body !== 'string' || body.trim() === '') return done(null, {});
+    try {
+      done(null, JSON.parse(body));
+    } catch {
+      done(Object.assign(new Error('invalid JSON body'), { statusCode: 400 }), undefined);
+    }
+  });
 
   // Safety net: every JSON response goes through the redactor, whatever route produced it.
   const safeLink = (s: string) => {

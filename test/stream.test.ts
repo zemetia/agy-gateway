@@ -1,3 +1,4 @@
+import { Writable } from 'node:stream';
 import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -268,6 +269,24 @@ describe('sessions over HTTP, WebSocket and SSE', () => {
         return true;
       }
     });
+  });
+
+  it('log lines are redacted, and logging a request stays cheap (regression: 30 s per request)', async () => {
+    const lines: string[] = [];
+    const stream = new Writable({ write: (c, _e, cb) => (lines.push(String(c)), cb()) });
+    const cfg = testConfig(path.join(dir, 'ws'), { ACCOUNTS_DIR: path.join(dir, 'accounts'), LOG_LEVEL: 'info', RATE_LIMIT_PER_MIN: '1000' });
+    const { registry } = await setupAccounts(cfg.accountsDir, { main: { loggedIn: true } });
+    tasks = new TaskManager(cfg, fakeRunner(), registry, { info: () => {}, warn: () => {} });
+    app = await buildApp({ cfg, tasks, accounts: registry, logStream: stream });
+    const t = Date.now();
+    for (let i = 0; i < 20; i++) expect((await app.inject({ method: 'GET', url: '/v1/accounts', headers: authA })).statusCode).toBe(200);
+    expect(Date.now() - t).toBeLessThan(5000);
+    const secret = `gh${'p_'}${'Q'.repeat(36)}`;
+    app.log.info({ detail: `at /home/budi/x.txt with ${secret}`, nested: { list: ['C:\\Users\\budi\\a.txt'] } }, `file:///C:/Users/budi/y.txt ${secret}`);
+    const out = lines.join('');
+    expect(out).toContain('"route":"/v1/accounts"');
+    expect(out).not.toMatch(/budi|ghp_|authorization|Bearer/);
+    expect(out).not.toContain(TOKEN_A);
   });
 
   it('every JSON response passes the redactor; /v1/accounts keeps e-mails', async () => {
