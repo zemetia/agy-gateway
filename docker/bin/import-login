@@ -25,9 +25,10 @@ umask 077
 mkdir -p "$home/.gemini/antigravity-cli"
 file="$home/.gemini/antigravity-cli/antigravity-oauth-token"
 
-node - "$file" "$home/account.json" <<'JS'
+# The script goes in argv (node -e) so that stdin stays the credential.
+script=$(cat <<'JS'
 const fs = require('node:fs');
-const [file, metaFile] = process.argv.slice(2);
+const [file, metaFile] = process.argv.slice(1);
 let raw = '';
 try { raw = fs.readFileSync(0, 'utf8'); } catch {}
 let cred;
@@ -45,6 +46,8 @@ meta.addedAt ??= new Date().toISOString();
 fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 });
 console.error(`import-login: credential for ${meta.email ?? 'unknown e-mail'} installed`);
 JS
+)
+node -e "$script" "$file" "$home/account.json"
 
 if agy-as "$id" models >/dev/null 2>&1; then
   echo "OK: account '$id' is signed in. Refresh the gateway: GET /v1/accounts?refresh=1"
