@@ -6,6 +6,7 @@ import { createRedactor, type Config } from './config.js';
 import { listPublic, type PublicArtifact } from './artifacts.js';
 import type { Redactor } from './redact.js';
 import type { Runner, RunResult } from './runner.js';
+import { listArtifacts } from './files.js';
 import { Slots } from './slots.js';
 import { DEFAULT_VERIFICATION_MESSAGE, findVerificationUrls, isVerificationReply, isVerificationUrl, mentionsVerification, scanAgyLogs, snapshotAgyLogs, VERIFICATION_CODE } from './verification.js';
 
@@ -375,6 +376,12 @@ export class TaskManager {
       : { text: result.stdout.trim(), agyStatus: null, conversationId: null, usage: null, durationSeconds: null };
 
     const detail = tail(result.stderr);
+    const perms = Array.isArray(parsed?.permissions) ? (parsed.permissions as { kind?: unknown; title?: unknown; decision?: unknown; reason?: unknown }[]) : [];
+    for (const p of perms) {
+      // Redacted: titles carry paths and arguments.
+      this.log.info({ taskId: rec.id, account, kind: String(p.kind), decision: String(p.decision), reason: String(p.reason), title: this.redactor.redact(String(p.title ?? '')).slice(0, 200) }, 'agy permission request');
+    }
+    const deniedTool = perms.find((p) => p.decision === 'denied');
     if (!result.cancelled && !result.timedOut && result.exitCode !== 0 && SIGN_IN_RE.test(`${result.stderr}
 ${output.text}`)) {
       this.accounts.markLoggedOut(account);
@@ -398,6 +405,13 @@ ${output.text}`)) {
         code: 'agy_failed',
         message: agyError || `agy exited with code ${result.exitCode ?? result.signal}`,
         ...(detail ? { detail } : {}),
+      });
+    } else if (deniedTool && !output.text.trim() && (await listArtifacts(path.join(this.taskDir(id), 'out')).catch(() => [])).length === 0) {
+      // agy wanted a tool the gateway refused and then gave up: no answer, no file. Not a success.
+      await this.finish(rec, 'failed', output, {
+        code: 'tool_denied',
+        message: `agy ended without an answer or a file after the gateway denied a tool (${String(deniedTool.kind)}: ${String(deniedTool.reason)})`,
+        detail: String(deniedTool.title ?? ''),
       });
     } else {
       await this.finish(rec, 'succeeded', output, null);

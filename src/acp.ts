@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import type { PermissionDecision } from './permissions.js';
 import { killTree, reapTagged, RUN_ENV } from './proc.js';
 
 export class AcpError extends Error {
@@ -12,7 +13,13 @@ export class AcpError extends Error {
 }
 
 export type Json = Record<string, unknown>;
-export type AcpHandlers = { onUpdate: (update: Json) => void; onPermission: (params: Json) => void };
+export type AcpHandlers = {
+  onUpdate: (update: Json) => void;
+  /** Called after each permission request was answered, with the decision that was sent. */
+  onPermission: (params: Json, decision: PermissionDecision) => void;
+  /** Decides a permission request; without it (or if it throws) every request is denied. */
+  decide?: (params: Json) => Promise<PermissionDecision>;
+};
 export type AcpSpawn = { command: string; prefixArgs?: string[]; cwd: string; env: NodeJS.ProcessEnv; killGraceMs: number };
 
 const MAX_LINE = 32 * 1024 * 1024;
@@ -117,6 +124,19 @@ export class AcpProcess {
     if (this.bufLen > MAX_LINE) void this.kill();
   }
 
+  /** Asks the run's policy (default: deny), answers agy, then reports the decision. */
+  private async answerPermission(id: unknown, params: Json): Promise<void> {
+    const options = Array.isArray(params.options) ? (params.options as Json[]) : [];
+    let d: PermissionDecision = { allow: false, kind: 'unknown', reason: 'denied by default', paths: [] };
+    if (this.h.decide) d = await this.h.decide(params).catch((err: Error) => ({ ...d, reason: `policy error: ${err.message}` }));
+    const allow = d.allow ? (options.find((o) => o.kind === 'allow_once') ?? options.find((o) => o.kind === 'allow_always')) : undefined;
+    if (d.allow && !allow) d = { ...d, allow: false, reason: 'agy offered no allow option' };
+    const reject = options.find((o) => o.kind === 'reject_once') ?? options.find((o) => o.kind === 'reject_always');
+    const pick = allow ?? reject;
+    this.send({ jsonrpc: '2.0', id, result: { outcome: pick ? { outcome: 'selected', optionId: pick.optionId } : { outcome: 'cancelled' } } });
+    this.h.onPermission(params, d);
+  }
+
   private line(line: string): void {
     let m: Json;
     try {
@@ -128,11 +148,7 @@ export class AcpProcess {
     const params = (m.params ?? {}) as Json;
     if (typeof m.method === 'string' && m.id !== undefined) {
       if (m.method === 'session/request_permission') {
-        // Safe default: always deny, and tell the client through a permission event.
-        const options = Array.isArray(params.options) ? (params.options as Json[]) : [];
-        const reject = options.find((o) => o.kind === 'reject_once') ?? options.find((o) => o.kind === 'reject_always');
-        this.send({ jsonrpc: '2.0', id: m.id, result: { outcome: reject ? { outcome: 'selected', optionId: reject.optionId } : { outcome: 'cancelled' } } });
-        this.h.onPermission(params);
+        void this.answerPermission(m.id, params);
       } else {
         // No fs/terminal/form capability was offered; refuse so agy never waits for an answer.
         this.send({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'method not supported' } });

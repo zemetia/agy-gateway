@@ -1,5 +1,6 @@
 import { AcpError, AcpProcess, type Json } from './acp.js';
 import type { Runner, RunResult } from './runner.js';
+import { WorkspacePolicy } from './permissions.js';
 import { findVerificationUrls } from './verification.js';
 
 export type AcpRunnerOptions = {
@@ -27,17 +28,26 @@ export function acpRunner(o: AcpRunnerOptions): Runner {
     let text = '';
     let denied = 0;
     const links: string[] = [];
+    // Writes inside the task's own in/ and out/ are allowed; everything else is denied.
+    const policy = new WorkspacePolicy(req.cwd);
+    const permissions: { kind: string; title: string; decision: 'allowed' | 'denied'; reason: string; paths: string[] }[] = [];
     const proc = new AcpProcess(
       { command: o.command, prefixArgs: o.prefixArgs, cwd: req.cwd, env: req.env, killGraceMs: o.killGraceMs },
       {
         onUpdate: (u) => {
+          policy.observe(u);
           const c = u.content as Json | undefined;
           if (u.sessionUpdate === 'agent_message_chunk' && c?.type === 'text' && typeof c.text === 'string' && text.length < 4 * 1024 * 1024) text += c.text;
           // Links can come outside the text (resource links, _meta): keep allowlisted ones in case
           // this turn turns out to be Google's "Verification Required" block.
           if (links.length < 20 && u.sessionUpdate !== 'agent_thought_chunk') for (const l of findVerificationUrls(JSON.stringify(u))) if (!links.includes(l)) links.push(l);
         },
-        onPermission: () => void denied++,
+        decide: (p) => policy.decide(p),
+        onPermission: (p, d) => {
+          if (!d.allow) denied++;
+          const call = (p.toolCall ?? {}) as Json;
+          if (permissions.length < 50) permissions.push({ kind: d.kind, title: typeof call.title === 'string' ? call.title.slice(0, 300) : '', decision: d.allow ? 'allowed' : 'denied', reason: d.reason, paths: d.paths.slice(0, 5) });
+        },
       },
     );
     let timedOut = false;
@@ -87,6 +97,7 @@ export function acpRunner(o: AcpRunnerOptions): Runner {
       duration_seconds: (Date.now() - started) / 1000,
       stop_reason: stopReason,
       permissions_denied: denied,
+      permissions,
       verification_urls: links,
       ...(ok ? {} : { error: error ?? `agy stopped: ${stopReason ?? 'unknown'}` }),
     };

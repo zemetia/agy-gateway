@@ -156,6 +156,28 @@ sleep 1
 procs | grep -q 'fake-acp.mjs' || fail "stop killed the session process (it must stay)"
 ok "stop: turn cancelled, agy process still there"
 
+# File writes on Linux (agy asks before every write here): inside out/ allowed and returned as an
+# artifact; a write into another account's HOME denied, nothing written, turn ends with tool_denied.
+turns_at_least() { # <sid> <n>
+  for _ in $(seq 1 75); do
+    v=$(curl -fsS "${AUTH[@]}" "$G/v1/sessions/$1")
+    echo "$v" | jq -e --argjson n "$2" '.turns >= $n and .state == "idle"' >/dev/null && return 0
+    sleep 0.2
+  done
+  return 1
+}
+sid=$(curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"text":"WRITE out/total.txt","account":"dev"}' $G/v1/sessions | jq -r .id)
+turns_at_least "$sid" 1 || fail "write turn did not finish"
+curl -fsS "${AUTH[@]}" "$G/v1/sessions/$sid" | jq -e '[.artifacts[].name] | index("total.txt") != null' >/dev/null || fail "write into out/ was not allowed: $(curl -fsS "${AUTH[@]}" "$G/v1/sessions/$sid")"
+curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"text":"WRITE /data/accounts/stub/stolen.txt"}' "$G/v1/sessions/$sid/messages" >/dev/null
+turns_at_least "$sid" 2 || fail "denied write turn did not finish"
+docker exec gw-stub test ! -e /data/accounts/stub/stolen.txt || fail "write outside the run folder went through"
+evs=$(curl -sN --max-time 2 "${AUTH[@]}" "$G/v1/sessions/$sid/events?after=0" || true)
+echo "$evs" | grep -q '"decision":"allowed"' || fail "no allowed permission event"
+echo "$evs" | grep -q '"code":"tool_denied"' || fail "no tool_denied error after the denied write: $evs"
+curl -fsS -X DELETE "${AUTH[@]}" "$G/v1/sessions/$sid" >/dev/null
+ok "writes: out/ allowed (artifact), another account's HOME denied (tool_denied, nothing written)"
+
 # "Verification Required": agy answers only that header and logs Google's error (with the link)
 # to its own log under the account HOME. The turn must fail, the account must be marked with the
 # link, and work pinned to it must be refused with the link.

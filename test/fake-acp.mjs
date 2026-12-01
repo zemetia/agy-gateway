@@ -10,6 +10,9 @@
 //   SPAWN       start a long-running grandchild and write its pid to spawned.pid
 //   HISTORY     reply with the number of earlier prompts in this conversation
 //   CRASH       exit the process in the middle of the turn
+//   WRITE <p>   like agy on Linux: announce an edit of <p> (locations + rawInput), ask permission,
+//               write the file only if allowed; when denied, end the turn with no text at all
+//               (WRITE_TITLE <p>: the same, but the path is only in the title "File <p>")
 //   VERIFY      Google's eligibility block: log the full error (with validation_url) to agy's log
 //               file under HOME and answer only "⚠ Verification Required" with end_turn
 //               (VERIFY_NOLINK: the same without a log entry)
@@ -120,6 +123,31 @@ async function prompt(id, p) {
     chunk(sessionId, 'about to crash');
     await sleep(50);
     process.exit(3);
+  }
+  const w = /WRITE(_TITLE)? ([^\s]+)/.exec(text);
+  if (w) {
+    const target = w[2];
+    const abs = path.resolve(cwd, target);
+    const call = { toolCallId: 'call_w', title: `File ${target}`, kind: 'edit', status: 'pending' };
+    if (!w[1]) Object.assign(call, { locations: [{ path: abs }], rawInput: { file_path: target, content: '42' } });
+    update(sessionId, { sessionUpdate: 'tool_call', ...call });
+    const r = await ask('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: 'call_w', title: call.title },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    if (r.result?.outcome?.optionId === 'allow') {
+      mkdirSync(path.dirname(abs), { recursive: true });
+      writeFileSync(abs, `42${'\n'}`);
+      update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call_w', status: 'completed' });
+      chunk(sessionId, 'Saved the total.');
+    } else {
+      update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call_w', status: 'failed' });
+    }
+    return finish('end_turn');
   }
   if (/VERIFY/.test(text)) {
     if (!/VERIFY_NOLINK/.test(text)) writeAgyBlockLog(path.join(process.env.HOME ?? cwd, '.gemini', 'antigravity-cli', 'log', `acp-server-${process.pid}.log`));

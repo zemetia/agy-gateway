@@ -8,7 +8,7 @@ export type EventData = {
   message: { state: 'accepted' | 'started' | 'dropped' };
   'text.delta': { text: string };
   tool: { toolCallId: string; kind: string; title: string; status: string };
-  permission: { toolCallId: string; title: string; decision: 'denied' };
+  permission: { toolCallId: string; title: string; kind: string; decision: 'allowed' | 'denied'; reason: string };
   artifact: { name: string; mime: string; size: number; url: string };
   /** verificationUrl only with code account_verification_required (Google's link, or null). */
   error: { code: string; message: string; verificationUrl?: string | null };

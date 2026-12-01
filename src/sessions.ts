@@ -8,6 +8,7 @@ import type { Config } from './config.js';
 import { EventLog, type SessionEvent } from './events.js';
 import { listArtifacts, uniqueName } from './files.js';
 import type { Redactor, StreamRedactor } from './redact.js';
+import { WorkspacePolicy, type PermissionDecision } from './permissions.js';
 import type { Slots } from './slots.js';
 import { findVerificationUrls, isVerificationReply, scanAgyLogs, snapshotAgyLogs, VERIFICATION_CODE } from './verification.js';
 import { composePrompt, type InputFile } from './tasks.js';
@@ -40,6 +41,8 @@ type Turn = {
   /** Raw answer text (first 4 KiB) and allowlisted links: to recognise Google's eligibility block. */
   raw: string;
   links: string[];
+  /** First tool the gateway denied in this turn (kind, reason, title). */
+  denied: { kind: string; reason: string; title: string } | null;
 };
 
 export type CreateSession = { ownerId: string; account?: string; model?: string; effort?: string };
@@ -73,6 +76,7 @@ export class Session {
   private detachedAt: number | null = null;
   private closing: Promise<void> | null = null;
   private readonly seen = new Map<string, string>();
+  private readonly policy: WorkspacePolicy;
 
   constructor(
     private readonly d: SessionDeps,
@@ -84,6 +88,8 @@ export class Session {
   ) {
     this.dir = path.resolve(d.cfg.workspaceDir, 'sessions', this.id);
     this.events = new EventLog(this.id, d.redactor, d.cfg.eventBufferMax, d.cfg.eventBufferBytes);
+    // Writes inside this session's own in/ and out/ are allowed; everything else is denied.
+    this.policy = new WorkspacePolicy(this.dir);
   }
 
   get outDir(): string {
@@ -138,7 +144,8 @@ export class Session {
       { command: agy?.command ?? cfg.agyBin, prefixArgs: agy?.prefixArgs, cwd: this.dir, env: accounts.envFor(this.account), killGraceMs: cfg.killGraceMs },
       {
         onUpdate: (u) => void (this.proc === proc && this.onUpdate(u)),
-        onPermission: (p) => void (this.proc === proc && this.onPermission(p)),
+        decide: (p) => this.policy.decide(p),
+        onPermission: (p, d) => void (this.proc === proc && this.onPermission(p, d)),
       },
     );
     this.proc = proc;
@@ -273,7 +280,7 @@ export class Session {
     if (this.closing || this.turn || this.state === 'starting' || this.queue.length === 0) return;
     if (!this.d.slots.tryAcquire(this.account)) return this.setState('queued');
     const msg = this.queue.shift()!;
-    this.turn = { msg, text: this.d.redactor.stream(), prompts: new Set(), prompted: false, stop: '', raw: '', links: [] };
+    this.turn = { msg, text: this.d.redactor.stream(), prompts: new Set(), prompted: false, stop: '', raw: '', links: [], denied: null };
     void this.run(this.turn);
   }
 
@@ -330,7 +337,12 @@ export class Session {
     await accounts.syncSecrets(redactor).catch(() => undefined);
     const tail = t.text.flush();
     if (tail) this.events.emit('text.delta', { text: tail }, t.msg.id);
-    if (!this.closing) await this.emitArtifacts(t).catch(() => undefined);
+    const newFiles = this.closing ? 0 : await this.emitArtifacts(t).catch(() => 0);
+    if (!blocked && !t.stop && t.denied && !t.raw.trim() && newFiles === 0) {
+      // agy wanted a tool the gateway refused and then ended the turn with no answer and no file.
+      this.events.emit('error', { code: 'tool_denied', message: `agy ended the turn without an answer or a file after the gateway denied a tool (${t.denied.kind}: ${t.denied.reason}): ${t.denied.title}` }, t.msg.id);
+      stopReason = 'error';
+    }
     this.turns++;
     this.lastActivity = Date.now();
     this.turn = null;
@@ -352,6 +364,7 @@ export class Session {
   }
 
   private onUpdate(u: Json): void {
+    this.policy.observe(u);
     const t = this.turn;
     if (!t) return;
     if (t.links.length < 20 && t.raw.length < 4096 && u.sessionUpdate !== 'agent_thought_chunk') for (const l of findVerificationUrls(JSON.stringify(u))) if (!t.links.includes(l)) t.links.push(l);
@@ -367,9 +380,12 @@ export class Session {
     }
   }
 
-  private onPermission(p: Json): void {
+  private onPermission(p: Json, d: PermissionDecision): void {
     const call = (p.toolCall ?? {}) as Json;
-    this.events.emit('permission', { toolCallId: this.clean(call.toolCallId, 100), title: this.clean(call.title), decision: 'denied' }, this.turn?.msg.id ?? null);
+    const title = this.clean(call.title);
+    const t = this.turn;
+    if (t && !d.allow && !t.denied) t.denied = { kind: d.kind, reason: d.reason, title };
+    this.events.emit('permission', { toolCallId: this.clean(call.toolCallId, 100), title, kind: this.clean(d.kind, 40), decision: d.allow ? 'allowed' : 'denied', reason: d.reason }, t?.msg.id ?? null);
   }
 
   /** Redact first, truncate after: cutting a secret in half could make it unrecognisable. */
@@ -378,7 +394,8 @@ export class Session {
     return v.length > 64 * 1024 ? '[too long]' : this.d.redactor.redact(v).slice(0, max);
   }
 
-  private async emitArtifacts(t: Turn): Promise<void> {
+  private async emitArtifacts(t: Turn): Promise<number> {
+    let n = 0;
     for (const a of await listArtifacts(this.outDir)) {
       const st = await stat(path.join(this.outDir, ...a.name.split('/'))).catch(() => null);
       if (!st) continue;
@@ -387,7 +404,9 @@ export class Session {
       this.seen.set(a.name, mark);
       const p = publicName(this.d.redactor, a.name);
       this.events.emit('artifact', { name: p.name, mime: a.mime, size: a.size }, t.msg.id, { url: artifactUrl(this.base, p.ref) });
+      n++;
     }
+    return n;
   }
 
   artifacts() {
