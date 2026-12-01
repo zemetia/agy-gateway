@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { AccountRegistry, defaultExec } from './accounts.js';
+import { acpRunner } from './acp-runner.js';
 import { buildApp } from './app.js';
 import { createRedactor, loadConfig } from './config.js';
 import { spawnRunner } from './runner.js';
@@ -26,7 +27,13 @@ async function main() {
   };
   // One set of concurrency slots for tasks and session turns together.
   const slots = new Slots(cfg.maxConcurrency, cfg.maxConcurrencyPerAccount);
-  const tasks = new TaskManager(cfg, spawnRunner(cfg.agyBin, [], cfg.killGraceMs), accounts, log, { slots, redactor });
+  // acp (default): permission requests are denied by the gateway. print: `agy -p` in headless auto
+  // mode, which may read outside the task workspace without asking (see README).
+  const runner =
+    cfg.taskEngine === 'acp'
+      ? acpRunner({ command: cfg.agyBin, killGraceMs: cfg.killGraceMs, stopGraceMs: cfg.stopGraceMs, mode: cfg.taskMode })
+      : spawnRunner(cfg.agyBin, [], cfg.killGraceMs);
+  const tasks = new TaskManager(cfg, runner, accounts, log, { slots, redactor });
   await tasks.init();
   const sessions = new SessionManager({ cfg, accounts, redactor, slots });
   await sessions.init();

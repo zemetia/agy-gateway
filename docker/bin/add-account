@@ -40,14 +40,14 @@ meta.addedAt ??= new Date().toISOString();
 fs.writeFileSync(file, JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 });
 JS
 
-# Trust the task workspace so headless runs there are not blocked by the workspace-trust prompt.
-node - "$home/.gemini/antigravity-cli/settings.json" "$WORKSPACE_DIR/tasks" <<'JS'
+# Trust the task and session workspaces so runs there are not blocked by the workspace-trust prompt.
+node - "$home/.gemini/antigravity-cli/settings.json" "$WORKSPACE_DIR/tasks" "$WORKSPACE_DIR/sessions" <<'JS'
 const fs = require('node:fs');
-const [file, dir] = process.argv.slice(2);
+const [file, ...dirs] = process.argv.slice(2);
 let s = {};
 try { s = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
 const t = Array.isArray(s.trustedWorkspaces) ? s.trustedWorkspaces : [];
-if (!t.includes(dir)) s.trustedWorkspaces = [...t, dir];
+s.trustedWorkspaces = [...t, ...dirs.filter((d) => !t.includes(d))];
 fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n', { mode: 0o600 });
 JS
 

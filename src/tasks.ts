@@ -336,6 +336,12 @@ export class TaskManager {
     try {
       result = await this.runner({
         args: this.buildArgs(rec, prompt),
+        task: {
+          // A leading slash would run an agy slash command (the print engine disables those).
+          prompt: composePrompt(/^\s*\//.test(prompt) ? `User message:\n${prompt}` : prompt, rec.inputs),
+          ...(rec.model ? { model: rec.model } : {}),
+          ...(rec.effort ? { effort: rec.effort } : {}),
+        },
         cwd: this.taskDir(id),
         env: this.accounts.envFor(account),
         timeoutMs: rec.timeoutSec * 1000,

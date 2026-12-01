@@ -1,0 +1,99 @@
+import { AcpError, AcpProcess, type Json } from './acp.js';
+import type { Runner, RunResult } from './runner.js';
+
+export type AcpRunnerOptions = {
+  command: string;
+  prefixArgs?: string[];
+  killGraceMs: number;
+  /** How long agy gets to honour session/cancel before the tree is killed. */
+  stopGraceMs: number;
+  /** ACP session mode ("default": agy asks before anything risky, and the gateway says no). */
+  mode: string;
+};
+
+const RPC_TIMEOUT = 60_000;
+
+/**
+ * Runs a one-shot task through `agy acp` instead of `agy -p`. The difference that matters: in ACP
+ * every permission request comes to the gateway, which denies it. In a live test (agy 1.5.20) a
+ * read of a file outside the workspace was asked for and denied here, while `agy -p` read it
+ * without asking. The result mimics `agy -p --output-format json` so TaskManager needs no change.
+ */
+export function acpRunner(o: AcpRunnerOptions): Runner {
+  return async (req) => {
+    const t = req.task;
+    if (!t) throw new Error('acpRunner needs the structured task');
+    let text = '';
+    let denied = 0;
+    const proc = new AcpProcess(
+      { command: o.command, prefixArgs: o.prefixArgs, cwd: req.cwd, env: req.env, killGraceMs: o.killGraceMs },
+      {
+        onUpdate: (u) => {
+          const c = u.content as Json | undefined;
+          if (u.sessionUpdate === 'agent_message_chunk' && c?.type === 'text' && typeof c.text === 'string' && text.length < 4 * 1024 * 1024) text += c.text;
+        },
+        onPermission: () => void denied++,
+      },
+    );
+    let timedOut = false;
+    let cancelled = false;
+    let sessionId: string | null = null;
+    let killTimer: NodeJS.Timeout | undefined;
+    const stop = (why: 'timeout' | 'cancel') => {
+      if (timedOut || cancelled) return;
+      if (why === 'timeout') timedOut = true;
+      else cancelled = true;
+      if (sessionId) proc.notify('session/cancel', { sessionId });
+      killTimer = setTimeout(() => void proc.kill(), sessionId ? o.stopGraceMs : 0);
+    };
+    const onAbort = () => stop('cancel');
+    req.signal.addEventListener('abort', onAbort);
+    if (req.signal.aborted) stop('cancel');
+    const timer = setTimeout(() => stop('timeout'), req.timeoutMs);
+    const started = Date.now();
+    let res: Json | null = null;
+    let error: string | null = null;
+    try {
+      await proc.call('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: 'agy-gateway', version: '1' } }, RPC_TIMEOUT);
+      const s = await proc.call('session/new', { cwd: req.cwd, mcpServers: [] }, RPC_TIMEOUT);
+      if (typeof s.sessionId !== 'string') throw new AcpError('agy returned no session id');
+      sessionId = s.sessionId;
+      await setOption(proc, sessionId, 'mode', o.mode);
+      if (t.model) await setOption(proc, sessionId, 'model', t.model);
+      if (t.effort) await setOption(proc, sessionId, 'thought_level', t.effort);
+      if (cancelled || timedOut) throw new AcpError('stopped');
+      res = await proc.call('session/prompt', { sessionId, prompt: [{ type: 'text', text: t.prompt }] });
+    } catch (err) {
+      error = (err as Error).message;
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      req.signal.removeEventListener('abort', onAbort);
+      await proc.kill();
+    }
+    const stopReason = typeof res?.stopReason === 'string' ? res.stopReason : null;
+    const ok = !error && !timedOut && !cancelled && stopReason !== null && stopReason !== 'refusal' && stopReason !== 'cancelled';
+    const usage = res?.usage && typeof res.usage === 'object' ? res.usage : null;
+    const out = {
+      status: ok ? 'SUCCESS' : 'ERROR',
+      response: text,
+      conversation_id: sessionId,
+      usage,
+      duration_seconds: (Date.now() - started) / 1000,
+      stop_reason: stopReason,
+      permissions_denied: denied,
+      ...(ok ? {} : { error: error ?? `agy stopped: ${stopReason ?? 'unknown'}` }),
+    };
+    const result: RunResult = { exitCode: ok ? 0 : 1, signal: null, stdout: JSON.stringify(out), stderr: error ?? '', timedOut, cancelled };
+    return result;
+  };
+}
+
+async function setOption(proc: AcpProcess, sessionId: string, configId: string, value: string): Promise<void> {
+  const res = await proc.call('session/set_config_option', { sessionId, configId, value }, RPC_TIMEOUT).catch((err: Error) => {
+    throw new AcpError(`agy does not offer ${configId} "${value}": ${err.message}`);
+  });
+  const opts = Array.isArray(res.configOptions) ? (res.configOptions as Json[]) : [];
+  const cur = opts.find((x) => x.id === configId)?.currentValue;
+  if (typeof cur !== 'string' || !(cur === value || (configId === 'model' && value.startsWith(`${cur}-`)))) throw new AcpError(`agy does not offer ${configId} "${value}"`);
+}

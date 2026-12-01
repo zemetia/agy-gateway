@@ -6,9 +6,7 @@ import { createRedactor } from '../src/config.js';
 import type { SessionEvent } from '../src/events.js';
 import { SessionManager, type Session } from '../src/sessions.js';
 import { Slots } from '../src/slots.js';
-import { setupAccounts, sleep, tempDir, testConfig, until } from './helpers.js';
-
-export const FAKE_ACP = path.join(__dirname, 'fake-acp.mjs');
+import { FAKE_ACP, setupAccounts, sleep, tempDir, testConfig, textOf, until } from './helpers.js';
 
 const alive = (pid: number) => {
   try {
@@ -18,12 +16,6 @@ const alive = (pid: number) => {
     return false;
   }
 };
-
-export const textOf = (events: SessionEvent[], turnId?: string) =>
-  events
-    .filter((e) => e.type === 'text.delta' && (!turnId || e.turnId === turnId))
-    .map((e) => (e.data as { text: string }).text)
-    .join('');
 
 const doneOf = (events: SessionEvent[], turnId: string) => events.find((e) => e.type === 'done' && e.turnId === turnId)?.data as { stopReason: string } | undefined;
 

@@ -9,8 +9,7 @@ import type { SessionEvent } from '../src/events.js';
 import { SessionManager } from '../src/sessions.js';
 import { Slots } from '../src/slots.js';
 import { TaskManager } from '../src/tasks.js';
-import { fakeRunner, ok, setupAccounts, TOKEN_A, TOKEN_B, tempDir, testConfig, until } from './helpers.js';
-import { FAKE_ACP, textOf } from './sessions.test.js';
+import { FAKE_ACP, fakeRunner, ok, setupAccounts, textOf, TOKEN_A, TOKEN_B, tempDir, testConfig, until } from './helpers.js';
 
 const authA = { authorization: `Bearer ${TOKEN_A}` };
 const authB = { authorization: `Bearer ${TOKEN_B}` };

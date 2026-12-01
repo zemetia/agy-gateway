@@ -133,3 +133,11 @@ export async function setupAccounts(
   await registry.refresh();
   return { registry, setLoggedIn: (id, v) => state.set(id, v), execCalls };
 }
+
+export const FAKE_ACP = path.join(__dirname, 'fake-acp.mjs');
+
+export const textOf = (events: { type: string; turnId: string | null; data: object }[], turnId?: string) =>
+  events
+    .filter((e) => e.type === 'text.delta' && (!turnId || e.turnId === turnId))
+    .map((e) => (e.data as { text: string }).text)
+    .join('');

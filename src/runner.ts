@@ -3,7 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { killTree, reapTagged, RUN_ENV } from './proc.js';
 
 export type RunRequest = {
+  /** Command line for `agy -p` (print engine). */
   args: string[];
+  /** The same request in structured form (ACP engine). */
+  task?: { prompt: string; model?: string; effort?: string };
   cwd: string;
   env: NodeJS.ProcessEnv;
   timeoutMs: number;

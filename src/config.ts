@@ -53,6 +53,8 @@ const EnvSchema = z.object({
   SESSION_MAX_QUEUE: int(10, 1),
   SESSION_STOP_GRACE_SEC: int(10, 1),
   SESSION_MODE: z.enum(['default', 'accept-edits', 'auto', 'plan']).default('default'),
+  TASK_ENGINE: z.enum(['acp', 'print']).default('acp'),
+  TASK_MODE: z.enum(['default', 'accept-edits', 'auto', 'plan']).default('default'),
   EVENT_BUFFER_MAX: int(2000, 10),
   EVENT_BUFFER_BYTES: int(2 * 1024 * 1024, 1024),
 
@@ -106,6 +108,8 @@ export type Config = {
   maxSessionQueue: number;
   stopGraceMs: number;
   sessionMode: string;
+  taskEngine: 'acp' | 'print';
+  taskMode: string;
   eventBufferMax: number;
   eventBufferBytes: number;
   wsAllowedOrigins: string[];
@@ -216,6 +220,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxSessionQueue: e.SESSION_MAX_QUEUE,
     stopGraceMs: e.SESSION_STOP_GRACE_SEC * 1000,
     sessionMode: e.SESSION_MODE,
+    taskEngine: e.TASK_ENGINE,
+    taskMode: e.TASK_MODE,
     eventBufferMax: e.EVENT_BUFFER_MAX,
     eventBufferBytes: e.EVENT_BUFFER_BYTES,
     wsAllowedOrigins: list(e.WS_ALLOWED_ORIGINS).map((o) => o.toLowerCase()),
