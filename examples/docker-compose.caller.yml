@@ -1,0 +1,43 @@
+# Example: a caller container on the same private network as agy-gateway.
+#
+# agy-gateway (docker-compose.yml in the repo root) publishes no ports. Any container attached to
+# the external network named by AGY_NETWORK (default "agy-internal") reaches it at
+# http://agy-gateway:8080. This file runs the two example clients once against it.
+#
+#   docker network create agy-internal            # once per server (skip if it exists)
+#   docker compose -f examples/docker-compose.caller.yml run --rm ws-demo "Halo!"
+#   docker compose -f examples/docker-compose.caller.yml run --rm sse-demo "Halo!"
+#
+# PLACEHOLDER secret below: use one of the tokens from the gateway's AGY_GATEWAY_TOKENS, ideally a
+# token reserved for this caller, and keep it in the caller's own .env or a Docker secret.
+services:
+  ws-demo:
+    image: node:22-bookworm-slim
+    working_dir: /app
+    volumes:
+      - ./:/app/examples:ro
+    environment:
+      AGY_GATEWAY_URL: http://agy-gateway:8080
+      AGY_GATEWAY_TOKEN: ${AGY_GATEWAY_TOKEN:-REPLACE_WITH_A_GATEWAY_TOKEN_OF_32_CHARS_OR_MORE}
+    # "ws" is the only dependency of the WebSocket example.
+    entrypoint: ["sh", "-c", "npm install --no-save --silent ws@8 >/dev/null && node examples/ws-client.mjs \"$$@\"", "--"]
+    networks: [agy-internal]
+
+  sse-demo:
+    image: node:22-bookworm-slim
+    working_dir: /app
+    volumes:
+      - ./:/app/examples:ro
+    environment:
+      AGY_GATEWAY_URL: http://agy-gateway:8080
+      AGY_GATEWAY_TOKEN: ${AGY_GATEWAY_TOKEN:-REPLACE_WITH_A_GATEWAY_TOKEN_OF_32_CHARS_OR_MORE}
+    entrypoint: ["node", "examples/sse-client.mjs"]
+    networks: [agy-internal]
+
+  # A long-running app would look the same: attach it to agy-internal and call
+  # http://agy-gateway:8080/v1/... with "Authorization: Bearer <token>". No ports are needed.
+
+networks:
+  agy-internal:
+    external: true
+    name: ${AGY_NETWORK:-agy-internal}
