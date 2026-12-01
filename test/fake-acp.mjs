@@ -10,9 +10,13 @@
 //   SPAWN       start a long-running grandchild and write its pid to spawned.pid
 //   HISTORY     reply with the number of earlier prompts in this conversation
 //   CRASH       exit the process in the middle of the turn
+//   VERIFY      Google's eligibility block: log the full error (with validation_url) to agy's log
+//               file under HOME and answer only "⚠ Verification Required" with end_turn
+//               (VERIFY_NOLINK: the same without a log entry)
 import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { writeAgyBlockLog } from './fake-agy-log.mjs';
 
 // Conversations survive a restart (as agy's do), kept under the account HOME.
 const histFile = path.join(process.env.HOME ?? process.cwd(), 'fake-acp-history.json');
@@ -117,6 +121,11 @@ async function prompt(id, p) {
     await sleep(50);
     process.exit(3);
   }
+  if (/VERIFY/.test(text)) {
+    if (!/VERIFY_NOLINK/.test(text)) writeAgyBlockLog(path.join(process.env.HOME ?? cwd, '.gemini', 'antigravity-cli', 'log', `acp-server-${process.pid}.log`));
+    chunk(sessionId, `${'\n'}⚠ Verification Required${'\n'}`);
+    return finish('end_turn');
+  }
   if (/PERMISSION/.test(text)) {
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'call_1', title: `Run rm -rf ${cwd}/x`, kind: 'execute', status: 'pending', rawInput: { command: 'rm -rf /' } });
     const r = await ask('session/request_permission', {
@@ -165,3 +174,4 @@ async function prompt(id, p) {
   chunk(sessionId, ' world');
   return finish('end_turn');
 }
+

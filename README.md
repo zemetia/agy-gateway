@@ -320,7 +320,7 @@ Respons: `202` + header `Location` untuk async, atau `200` untuk sync. Body-nya 
 }
 ```
 
-Status task: `queued`, `running`, `succeeded`, `failed`, `cancelled`. Kalau gagal, `error.code` berisi salah satu dari `timeout`, `agy_failed`, `cancelled`, `account_logged_out`, `no_account_available`, `gateway_restarted`, atau `runner_error`.
+Status task: `queued`, `running`, `succeeded`, `failed`, `cancelled`. Kalau gagal, `error.code` berisi salah satu dari `timeout`, `agy_failed`, `cancelled`, `account_logged_out`, `account_verification_required` (lihat [Troubleshooting](#troubleshooting); `error.verificationUrl` berisi link verifikasi Google atau `null`), `no_account_available`, `gateway_restarted`, atau `runner_error`.
 
 Kode error HTTP:
 
@@ -347,7 +347,7 @@ Membatalkan task kalau masih berjalan (process tree dibunuh), lalu menghapus wor
 
 ### `GET /v1/accounts`
 
-Menampilkan daftar akun: `id`, `email`, `label`, `loggedIn`, `checkedAt`, `lastUsedAt`, `running` (task + turn sesi yang sedang jalan), `queued`, dan `sessions`. Token atau isi file auth tidak pernah ditampilkan. Ini satu-satunya route yang **tidak** menyamarkan email (sesuai permintaan), hal lain tetap diredaksi. Tambahkan `?refresh=1` untuk memindai ulang dan mengecek login saat itu juga.
+Menampilkan daftar akun: `id`, `email`, `label`, `loggedIn`, `checkedAt`, `lastUsedAt`, `running` (task + turn sesi yang sedang jalan), `queued`, dan `sessions`. Token atau isi file auth tidak pernah ditampilkan. Ini satu-satunya route yang **tidak** menyamarkan email (sesuai permintaan), hal lain tetap diredaksi. Tambahkan `?refresh=1` untuk memindai ulang dan mengecek login saat itu juga. Field `verificationRequired` (boolean) dan `verification` (`{message, url, detectedAt}` atau `null`) menandai akun yang diblokir Google sampai diverifikasi ("Verification Required"); akun seperti itu tidak dipakai round-robin, dan `?refresh=1` mengeceknya ulang.
 
 ### Akun: ringkasan route
 
@@ -416,7 +416,7 @@ Setiap event berbentuk:
 | `tool` | `{toolCallId, kind, title, status}` | Aktivitas tool agy (misalnya `edit`, `read`, `execute`; `pending`/`in_progress`/`completed`/`failed`). Argumen dan output mentah tool tidak pernah dikirim. |
 | `permission` | `{toolCallId, title, decision: "denied"}` | agy minta izin dan gateway menolaknya. |
 | `artifact` | `{name, mime, size, url}` | File baru/berubah di `out/` setelah satu turn. |
-| `error` | `{code, message}` | Misalnya `agy_failed`, `cancel_forced` (agy tidak berhenti, lalu dibunuh). |
+| `error` | `{code, message, verificationUrl?}` | Misalnya `agy_failed`, `cancel_forced` (agy tidak berhenti, lalu dibunuh), `account_verification_required` (dengan `verificationUrl`; `done` lalu membawa `stopReason: "error"`). |
 | `done` | `{stopReason, usage}` | Turn selesai: `end_turn`, `cancelled`, `timeout`, `error`, … |
 
 Frame tanpa `id` (bukan bagian dari log event): `gap` (`{requestedAfter, oldestId, lastId}`, event yang diminta sudah tidak ada di buffer) dan, khusus WebSocket, `reply` (jawaban untuk perintah klien, membawa `requestId`, `ok`, dan `result` atau `error`).
@@ -677,6 +677,12 @@ Untuk sesi dan mesin task ACP, agy diganti dengan [`test/fake-acp.mjs`](test/fak
 - **`accounts.loggedIn: 0`**: jalankan `add-account`, lalu `GET /v1/accounts?refresh=1`. Cek manual dengan `docker exec -it <c> agy-as <id> models`.
 - **Task `failed` dengan `agy_failed`**: lihat `error.message` dan `error.detail` (cuplikan stderr agy).
 - **Tool agy ditolak (event `permission` dengan `denied`)**: itu perilaku default. agy tidak boleh menjalankan perintah shell atau membaca file di luar workspace. Kalau task memang butuh perintah shell (misalnya membuat grafik dengan Python), pilihannya adalah `TASK_MODE`/`SESSION_MODE=auto` (agy menyetujui sendiri perintah yang dianggapnya aman) atau `TASK_ENGINE=print`. Keduanya membuka lagi jalur yang dijelaskan di [Isolasi antar-akun](#isolasi-antar-akun), jadi hanya pakai kalau semua pemegang token dipercaya.
+- **Jawaban hanya `⚠ Verification Required` (error `account_verification_required`)**: Google memblokir akun Google itu untuk Antigravity sampai pemiliknya memverifikasi akun (atau mengajukan banding ToS). Login dan `agy models` tetap lolos, tetapi setiap prompt hanya dijawab baris itu (dulu gateway melaporkannya sebagai `succeeded`). Sekarang:
+  - task menjadi `failed` dengan `error.code: "account_verification_required"` dan `error.verificationUrl`; di sesi muncul event `error` dengan kode yang sama, lalu `done` dengan `stopReason: "error"`;
+  - akun ditandai di `GET /v1/accounts` (`verificationRequired: true`, `verification.message`, `verification.url`), dilewati round-robin, dan request yang menunjuk akun itu langsung dijawab **409** dengan `verificationUrl` (tanpa memanggil agy);
+  - link-nya diambil dari log agy sendiri (`~/.gemini/antigravity-cli/cli.log` atau `log/acp-server-*.log` di HOME akun): agy mencatat error lengkap Google di sana (`reason: VALIDATION_REQUIRED`, `validation_url`, `validation_error_message`), sedangkan jawaban ACP/`-p` hanya berisi judulnya. Hanya link https ke host Google/Antigravity (`accounts.google.com`, `support.google.com`, `*.antigravity.google`, …) yang lolos redaksi utuh; yang lain tetap disamarkan.
+
+  Cara membereskan: buka `verificationUrl` di browser yang **login dengan akun Google yang sama**, ikuti langkahnya (atau pakai link banding di halaman itu), lalu panggil `GET /v1/accounts?refresh=1`. Refresh mengirim satu prompt kecil untuk akun yang ditandai: kalau Google masih memblokir, tanda tetap ada (dengan link terbaru); kalau tidak, tanda dihapus. Kalau `verificationUrl` `null`, jalankan `docker exec -it <c> agy-as <id>` secara interaktif: CLI agy menampilkan "Please verify your account in your browser to continue:" beserta link-nya. Pilihan lain: login dengan akun Google lain.
 - **Sesi langsung `closed` dengan `reason: "disconnected"`**: klien terakhir putus lebih lama dari `SESSION_DISCONNECT_GRACE_SEC`. Sambung ulang lebih cepat, atau naikkan nilainya.
 - **WebSocket ditolak 403**: request membawa header `Origin` (dari browser) yang tidak ada di `WS_ALLOWED_ORIGINS`.
 - **Pemanggil tidak bisa resolve `agy-gateway`**: pastikan pemanggil ada di network `AGY_NETWORK` yang sama.
@@ -697,3 +703,4 @@ Untuk sesi dan mesin task ACP, agy diganti dengan [`test/fake-acp.mjs`](test/fak
 8. **Sesi, WebSocket, SSE, dan mesin task ACP** sudah diuji langsung dengan agy asli **di Windows** (127.0.0.1, satu akun, login lewat keyring Windows). Di container baru diuji dengan agy tiruan, karena login sungguhan di container (penyimpanan token berbasis file, alur URL + kode) belum pernah dicoba. Secara khusus, perilaku izin (apa yang ditanyakan agy dalam mode `default`) baru diamati di Windows.
 9. **Isolasi antar-akun di level OS belum diterapkan**. Lihat [Isolasi antar-akun](#isolasi-antar-akun).
 10. Workspace trust: gateway dan `add-account` sekarang juga menambahkan `/workspace/sessions` ke `trustedWorkspaces`. Belum diamati apakah ACP di Linux memerlukannya.
+11. **Link "Verification Required" di container.** Bahwa agy mencatat error Google lengkap (`VALIDATION_REQUIRED` + `validation_url`) di `cli.log` dilihat langsung di agy 1.5.21 **di Windows**; jawaban ACP/`-p` di server Linux hanya berisi judulnya. Bahwa agy di Linux juga menulis link itu ke log di HOME akun, dan apakah `agy models` sudah memicu pengecekan itu, belum dibuktikan dengan akun yang terblokir; test memakai agy tiruan. Kalau log tidak berisi link, gateway tetap menandai akun dan task/sesi tetap gagal, hanya `verificationUrl` bernilai `null`.

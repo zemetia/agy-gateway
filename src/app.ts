@@ -3,7 +3,8 @@ import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import type { WebSocket } from 'ws';
 import { z } from 'zod';
-import { ACCOUNT_ID_RE, AccountError, type AccountRegistry } from './accounts.js';
+import { ACCOUNT_ID_RE, AccountError, VerificationError, type AccountRegistry } from './accounts.js';
+import { isVerificationUrl } from './verification.js';
 import { ArtifactError, readArtifact } from './artifacts.js';
 import { RateLimiter, TokenAuth } from './auth.js';
 import type { Config } from './config.js';
@@ -177,6 +178,8 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
     // Google's sign-in page for POST /v1/accounts/:id/login: public client id, PKCE challenge and
     // state only. The owner needs it intact; nothing secret is in it.
     if (SIGN_IN_URL.test(s)) return true;
+    // Google's verification / appeal link for a blocked account (allowlisted Google hosts only).
+    if (isVerificationUrl(s)) return true;
     const m = OWN_LINK.exec(s);
     if (!m) return false;
     if (m[1] === undefined) return true;
@@ -204,6 +207,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
       return reply.code(400).send({ error: 'invalid_request', issues: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })) });
     }
     if (err instanceof AccountError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
+    if (err instanceof VerificationError) return reply.code(409).send({ error: err.code, message: err.message, account: err.account, verificationUrl: err.verification.url });
     if (err instanceof SessionError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
     if (err instanceof ArtifactError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
     if (err instanceof BadRequest) return reply.code(400).send({ error: 'invalid_request', message: err.message });
@@ -273,7 +277,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
     v1.get<{ Querystring: { refresh?: string } }>('/accounts', async (req) => {
       req.keepEmails = true;
       const refresh = boolish.safeParse(req.query.refresh ?? false);
-      if (refresh.success && refresh.data) await accounts.refresh();
+      if (refresh.success && refresh.data) await accounts.refresh({ recheckVerification: true });
       // Explicit field list: never spread account objects into responses.
       return {
         selection: cfg.accountSelection,
@@ -285,6 +289,8 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
           loggedIn: a.loggedIn,
           checkedAt: a.checkedAt,
           lastUsedAt: a.lastUsedAt,
+          verificationRequired: a.verification !== null,
+          verification: a.verification,
           ...tasks.accountLoad(a.id),
           sessions: sessions.countOn(a.id),
           login: logins.get(a.id)?.status ?? null,
@@ -295,7 +301,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
     // ---- account sign-in over the API ----
     const accountView = (id: string) => {
       const a = accounts.get(id)!;
-      return { id: a.id, email: a.email, label: a.label, loggedIn: a.loggedIn, checkedAt: a.checkedAt, login: logins.get(id) };
+      return { id: a.id, email: a.email, label: a.label, loggedIn: a.loggedIn, checkedAt: a.checkedAt, verificationRequired: a.verification !== null, verification: a.verification, login: logins.get(id) };
     };
     const needAccount = (id: string) => {
       if (!accounts.get(id)) throw new AccountError(`unknown account "${id}"`, 404, 'unknown_account');

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { DEFAULT_VERIFICATION_MESSAGE, findVerificationUrls, isVerificationReply, isVerificationUrl, scanAgyLogs, snapshotAgyLogs, VERIFICATION_CODE, type Verification } from './verification.js';
 
 export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ACCOUNT_META = 'account.json';
@@ -17,6 +18,8 @@ export type Account = {
   loggedIn: boolean | null;
   checkedAt: string | null;
   lastUsedAt: string | null;
+  /** Google blocks this account until it is verified ("Verification Required"); kept in account.json. */
+  verification: Verification | null;
 };
 
 export type AgyInfo = { installed: boolean | null; version: string | null; checkedAt: string | null };
@@ -77,6 +80,18 @@ export const defaultExec =
       });
     });
 
+/** 409: Google requires this account to be verified first. Carries the link to do that. */
+export class VerificationError extends Error {
+  readonly statusCode = 409;
+  readonly code = VERIFICATION_CODE;
+  constructor(
+    readonly account: string,
+    readonly verification: Verification,
+  ) {
+    super(`account "${account}" must be verified with Google first: ${verification.message}`);
+  }
+}
+
 export class AccountError extends Error {
   constructor(
     message: string,
@@ -94,6 +109,8 @@ export type AccountRegistryOptions = {
   forceFileTokenStorage: boolean;
   exec: Exec;
   refreshIntervalMs: number;
+  /** Re-checks Google's eligibility block for one account: 'ok', the block, or null (unknown). */
+  verifyCheck?: (id: string) => Promise<'ok' | { message: string | null; url: string | null } | null>;
 };
 
 /**
@@ -162,12 +179,42 @@ export class AccountRegistry {
     const acc = this.find(ref);
     if (!acc) throw new AccountError(`unknown account "${ref}"`, 404, 'unknown_account');
     if (acc.loggedIn === false) throw new AccountError(`account "${acc.id}" is not signed in to agy`, 409, 'account_logged_out');
+    if (acc.verification) throw new VerificationError(acc.id, acc.verification);
     return acc;
   }
 
-  /** Accounts that may receive work: signed in, or not probed yet. */
+  /** Accounts that may receive work: signed in (or not probed yet) and not blocked by Google. */
   usable(): Account[] {
-    return this.list().filter((a) => a.loggedIn !== false);
+    return this.list().filter((a) => a.loggedIn !== false && !a.verification);
+  }
+
+  /** Why no account can take work: every signed-in one is blocked by Google, or none is signed in. */
+  noneUsable(): AccountError | VerificationError {
+    const blocked = this.list().find((a) => a.loggedIn !== false && a.verification);
+    if (blocked?.verification) return new VerificationError(blocked.id, blocked.verification);
+    return new AccountError('no signed-in agy account is available (run add-account in the container)', 503, 'no_account_available');
+  }
+
+  /** Records Google's "Verification Required" block; the account gets no work until it is cleared. */
+  async markVerificationRequired(id: string, v: { message?: string | null; url?: string | null }): Promise<Verification | null> {
+    const a = this.accounts.get(id);
+    if (!a) return null;
+    const url = v.url && isVerificationUrl(v.url) ? v.url : (a.verification?.url ?? null);
+    const reason = v.message ? v.message.replace(/\s+/g, ' ').trim().slice(0, 300) : null;
+    a.verification = {
+      message: reason ? `Google: "${reason}" ${DEFAULT_VERIFICATION_MESSAGE}` : DEFAULT_VERIFICATION_MESSAGE,
+      url,
+      detectedAt: new Date().toISOString(),
+    };
+    await this.writeMeta(id, { verification: a.verification }).catch(() => undefined);
+    return a.verification;
+  }
+
+  async clearVerification(id: string): Promise<void> {
+    const a = this.accounts.get(id);
+    if (!a?.verification) return;
+    a.verification = null;
+    await this.writeMeta(id, { verification: null }).catch(() => undefined);
   }
 
   markUsed(id: string): void {
@@ -234,8 +281,8 @@ export class AccountRegistry {
   }
 
   /** Rescans the accounts directory and re-probes agy and every account's login state. */
-  refresh(): Promise<void> {
-    this.inflight ??= this.probe().finally(() => (this.inflight = null));
+  refresh(opts: { recheckVerification?: boolean } = {}): Promise<void> {
+    this.inflight ??= this.probe(opts.recheckVerification === true).finally(() => (this.inflight = null));
     return this.inflight;
   }
 
@@ -254,6 +301,7 @@ export class AccountRegistry {
         loggedIn: prev?.loggedIn ?? null,
         checkedAt: prev?.checkedAt ?? null,
         lastUsedAt: prev?.lastUsedAt ?? null,
+        verification: prev ? prev.verification : meta.verification,
       });
       await this.ensureTrusted(ent.name).catch(() => undefined);
     }
@@ -271,7 +319,7 @@ export class AccountRegistry {
   }
 
   /** Merges e-mail/label into account.json (id metadata only, never secrets). */
-  async writeMeta(id: string, meta: { email?: string | null; label?: string | null }): Promise<void> {
+  async writeMeta(id: string, meta: { email?: string | null; label?: string | null; verification?: Verification | null }): Promise<void> {
     const file = path.join(this.homeOf(id), ACCOUNT_META);
     let cur: Record<string, unknown> = {};
     try {
@@ -345,7 +393,26 @@ export class AccountRegistry {
     return a.loggedIn;
   }
 
-  private async probe(): Promise<void> {
+  /** One tiny print-mode prompt: does Google still answer "Verification Required" for this account? */
+  private async promptCheck(id: string): Promise<'ok' | { message: string | null; url: string | null } | null> {
+    const home = this.homeOf(id);
+    const snap = await snapshotAgyLogs(home).catch(() => new Map<string, number>());
+    const r = await this.opts.exec(['-p', 'Reply with the single word OK.', '--output-format', 'json', '--disable-slash-commands'], this.envFor(id), 90_000);
+    let res: Record<string, unknown> | null = null;
+    try {
+      res = JSON.parse(r.stdout.slice(r.stdout.indexOf('{'))) as Record<string, unknown>;
+    } catch {
+      res = null;
+    }
+    const text = typeof res?.response === 'string' ? res.response : r.stdout;
+    if (isVerificationReply(text)) {
+      const logs = await scanAgyLogs(home, snap).catch(() => null);
+      return { message: logs?.message ?? null, url: logs?.urls[0] ?? findVerificationUrls(r.stdout)[0] ?? null };
+    }
+    return r.code === 0 && res?.status === 'SUCCESS' ? 'ok' : null;
+  }
+
+  private async probe(recheck = false): Promise<void> {
     const v = await this.opts.exec(['--version'], baseChildEnv(), 15_000);
     const installed = v.code === 0;
     this.agy = {
@@ -357,9 +424,26 @@ export class AccountRegistry {
     await Promise.all(
       this.list().map(async (a) => {
         if (!installed) return;
+        const snap = await snapshotAgyLogs(this.homeOf(a.id)).catch(() => new Map<string, number>());
         const r = await this.opts.exec(['models'], this.envFor(a.id), 30_000);
         a.loggedIn = r.code === 0 && /^\S+\t\S/m.test(r.stdout);
         a.checkedAt = new Date().toISOString();
+        // `agy models` exits 0 even while Google blocks the account. If agy logged the block
+        // (VALIDATION_REQUIRED with its link) during the probe, record it.
+        const logged = await scanAgyLogs(this.homeOf(a.id), snap).catch(() => null);
+        if (a.loggedIn && logged?.seen) {
+          await this.markVerificationRequired(a.id, { message: logged.message, url: logged.urls[0] ?? null });
+          return;
+        }
+        // Otherwise only an explicit refresh re-checks a blocked account, with one tiny prompt
+        // (opts.verifyCheck).
+        if (recheck && a.loggedIn && a.verification) {
+          const v = await (this.opts.verifyCheck ?? ((id: string) => this.promptCheck(id)))(a.id).catch(() => null);
+          // Still blocked: keep it (with the newest link). Fine or unknown: clear it; the next run
+          // recognises the block again if Google still has it.
+          if (v && v !== 'ok') await this.markVerificationRequired(a.id, v);
+          else await this.clearVerification(a.id);
+        }
       }),
     );
   }
@@ -385,12 +469,17 @@ export class AccountRegistry {
   }
 }
 
-async function readMeta(file: string): Promise<{ email: string | null; label: string | null }> {
+async function readMeta(file: string): Promise<{ email: string | null; label: string | null; verification: Verification | null }> {
   try {
     const m = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
     const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 200) : null);
-    return { email: str(m.email), label: str(m.label) };
+    const v = m.verification as Record<string, unknown> | null | undefined;
+    const verification =
+      v && typeof v === 'object' && typeof v.message === 'string'
+        ? { message: v.message.slice(0, 500), url: typeof v.url === 'string' && isVerificationUrl(v.url) ? v.url : null, detectedAt: typeof v.detectedAt === 'string' ? v.detectedAt : '' }
+        : null;
+    return { email: str(m.email), label: str(m.label), verification };
   } catch {
-    return { email: null, label: null };
+    return { email: null, label: null, verification: null };
   }
 }

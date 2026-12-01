@@ -10,7 +10,8 @@ export type EventData = {
   tool: { toolCallId: string; kind: string; title: string; status: string };
   permission: { toolCallId: string; title: string; decision: 'denied' };
   artifact: { name: string; mime: string; size: number; url: string };
-  error: { code: string; message: string };
+  /** verificationUrl only with code account_verification_required (Google's link, or null). */
+  error: { code: string; message: string; verificationUrl?: string | null };
   done: { stopReason: string; usage: Record<string, number> | null };
 };
 export type EventType = keyof EventData;

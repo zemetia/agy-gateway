@@ -7,6 +7,7 @@ import { listPublic, type PublicArtifact } from './artifacts.js';
 import type { Redactor } from './redact.js';
 import type { Runner, RunResult } from './runner.js';
 import { Slots } from './slots.js';
+import { DEFAULT_VERIFICATION_MESSAGE, findVerificationUrls, isVerificationReply, isVerificationUrl, mentionsVerification, scanAgyLogs, snapshotAgyLogs, VERIFICATION_CODE } from './verification.js';
 
 export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 const ACTIVE: ReadonlySet<TaskStatus> = new Set(['queued', 'running']);
@@ -35,7 +36,8 @@ export type TaskRecord = {
     usage: Record<string, number> | null;
     durationSeconds: number | null;
   } | null;
-  error: { code: string; message: string; detail?: string } | null;
+  /** verificationUrl: Google's link to verify the account (code account_verification_required). */
+  error: { code: string; message: string; detail?: string; verificationUrl?: string | null } | null;
 };
 
 export type CreateTaskInput = {
@@ -115,7 +117,7 @@ export class TaskManager {
       return { account: this.accounts.require(this.cfg.defaultAccount!).id, pinned: true };
     }
     if (this.accounts.usable().length === 0) {
-      throw new AccountError('no signed-in agy account is available (run add-account in the container)', 503, 'no_account_available');
+      throw this.accounts.noneUsable();
     }
     return { account: null, pinned: false };
   }
@@ -281,11 +283,18 @@ export class TaskManager {
           void this.finish(rec, 'failed', null, { code: 'account_logged_out', message: `account "${rec.account}" is no longer available` });
           continue;
         }
+        if (acc.verification) {
+          this.queue.splice(i, 1);
+          void this.finish(rec, 'failed', null, { code: VERIFICATION_CODE, message: acc.verification.message, verificationUrl: acc.verification.url });
+          continue;
+        }
         account = this.hasCapacity(acc.id) ? acc.id : null;
       } else {
         if (this.accounts.usable().length === 0) {
           this.queue.splice(i, 1);
-          void this.finish(rec, 'failed', null, { code: 'no_account_available', message: 'no signed-in agy account is available' });
+          const e = this.accounts.noneUsable();
+          const verificationUrl = 'verification' in e ? e.verification.url : undefined;
+          void this.finish(rec, 'failed', null, { code: e.code, message: e.message, ...(verificationUrl !== undefined ? { verificationUrl } : {}) });
           continue;
         }
         account = this.pickRoundRobin();
@@ -332,6 +341,7 @@ export class TaskManager {
     rec.startedAt = new Date().toISOString();
     await this.persist(rec);
 
+    const logSnap = await snapshotAgyLogs(this.accounts.homeOf(account)).catch(() => new Map<string, number>());
     let result: RunResult;
     try {
       result = await this.runner({
@@ -369,7 +379,16 @@ export class TaskManager {
 ${output.text}`)) {
       this.accounts.markLoggedOut(account);
     }
-    if (result.cancelled) {
+    const blocked = !result.cancelled && !result.timedOut && (isVerificationReply(output.text) || (output.agyStatus !== null && output.agyStatus !== 'SUCCESS' && mentionsVerification(`${parsed?.error ?? ''}\n${result.stderr}`)));
+    if (blocked) {
+      // Google's eligibility block: agy answers with just "⚠ Verification Required" and SUCCESS.
+      const fromRun = Array.isArray(parsed?.verification_urls) ? (parsed.verification_urls as unknown[]).filter((u): u is string => typeof u === 'string') : [];
+      const logs = await scanAgyLogs(this.accounts.homeOf(account), logSnap).catch(() => ({ urls: [], message: null }));
+      const url = [...logs.urls, ...fromRun, ...findVerificationUrls(`${result.stdout}\n${result.stderr}`)].find(isVerificationUrl) ?? null;
+      const v = await this.accounts.markVerificationRequired(account, { message: logs.message, url });
+      this.log.warn({ taskId: rec.id, account, link: url !== null }, 'account needs verification with Google');
+      await this.finish(rec, 'failed', output, { code: VERIFICATION_CODE, message: v?.message ?? DEFAULT_VERIFICATION_MESSAGE, verificationUrl: url });
+    } else if (result.cancelled) {
       await this.finish(rec, 'cancelled', output, { code: 'cancelled', message: 'cancelled by client' });
     } else if (result.timedOut) {
       await this.finish(rec, 'failed', output, { code: 'timeout', message: `agy exceeded the ${rec.timeoutSec}s timeout and was killed` });
@@ -397,7 +416,7 @@ ${output.text}`)) {
   private async finish(rec: TaskRecord, status: TaskStatus, output: TaskRecord['output'], error: TaskRecord['error']) {
     rec.status = status;
     rec.output = output && this.redactor.deep(output);
-    rec.error = error && this.redactor.deep(error);
+    rec.error = error && this.redactor.deep(error, { safe: isVerificationUrl });
     rec.finishedAt = new Date().toISOString();
     this.prompts.delete(rec.id);
     await this.persist(rec).catch((err) => this.log.warn({ taskId: rec.id, err: (err as Error).message }, 'persist failed'));

@@ -1,5 +1,6 @@
 import { AcpError, AcpProcess, type Json } from './acp.js';
 import type { Runner, RunResult } from './runner.js';
+import { findVerificationUrls } from './verification.js';
 
 export type AcpRunnerOptions = {
   command: string;
@@ -25,12 +26,16 @@ export function acpRunner(o: AcpRunnerOptions): Runner {
     if (!t) throw new Error('acpRunner needs the structured task');
     let text = '';
     let denied = 0;
+    const links: string[] = [];
     const proc = new AcpProcess(
       { command: o.command, prefixArgs: o.prefixArgs, cwd: req.cwd, env: req.env, killGraceMs: o.killGraceMs },
       {
         onUpdate: (u) => {
           const c = u.content as Json | undefined;
           if (u.sessionUpdate === 'agent_message_chunk' && c?.type === 'text' && typeof c.text === 'string' && text.length < 4 * 1024 * 1024) text += c.text;
+          // Links can come outside the text (resource links, _meta): keep allowlisted ones in case
+          // this turn turns out to be Google's "Verification Required" block.
+          if (links.length < 20 && u.sessionUpdate !== 'agent_thought_chunk') for (const l of findVerificationUrls(JSON.stringify(u))) if (!links.includes(l)) links.push(l);
         },
         onPermission: () => void denied++,
       },
@@ -82,6 +87,7 @@ export function acpRunner(o: AcpRunnerOptions): Runner {
       duration_seconds: (Date.now() - started) / 1000,
       stop_reason: stopReason,
       permissions_denied: denied,
+      verification_urls: links,
       ...(ok ? {} : { error: error ?? `agy stopped: ${stopReason ?? 'unknown'}` }),
     };
     const result: RunResult = { exitCode: ok ? 0 : 1, signal: null, stdout: JSON.stringify(out), stderr: error ?? '', timedOut, cancelled };

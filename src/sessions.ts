@@ -9,6 +9,7 @@ import { EventLog, type SessionEvent } from './events.js';
 import { listArtifacts, uniqueName } from './files.js';
 import type { Redactor, StreamRedactor } from './redact.js';
 import type { Slots } from './slots.js';
+import { findVerificationUrls, isVerificationReply, scanAgyLogs, snapshotAgyLogs, VERIFICATION_CODE } from './verification.js';
 import { composePrompt, type InputFile } from './tasks.js';
 
 export class SessionError extends Error {
@@ -36,6 +37,9 @@ type Turn = {
   prompted: boolean;
   stop: '' | 'cancelled' | 'timeout';
   killTimer?: NodeJS.Timeout;
+  /** Raw answer text (first 4 KiB) and allowlisted links: to recognise Google's eligibility block. */
+  raw: string;
+  links: string[];
 };
 
 export type CreateSession = { ownerId: string; account?: string; model?: string; effort?: string };
@@ -269,7 +273,7 @@ export class Session {
     if (this.closing || this.turn || this.state === 'starting' || this.queue.length === 0) return;
     if (!this.d.slots.tryAcquire(this.account)) return this.setState('queued');
     const msg = this.queue.shift()!;
-    this.turn = { msg, text: this.d.redactor.stream(), prompts: new Set(), prompted: false, stop: '' };
+    this.turn = { msg, text: this.d.redactor.stream(), prompts: new Set(), prompted: false, stop: '', raw: '', links: [] };
     void this.run(this.turn);
   }
 
@@ -281,9 +285,18 @@ export class Session {
     this.setState('running');
     this.events.emit('message', { state: 'started' }, t.msg.id);
     const timer = setTimeout(() => this.cancelTurn(t, 'timeout'), t.msg.timeoutSec * 1000);
+    const home = accounts.homeOf(this.account);
+    const logSnap = await snapshotAgyLogs(home).catch(() => new Map<string, number>());
+    let blocked = false;
     try {
-      const proc = await this.connect();
-      if (!t.stop) {
+      const known = accounts.get(this.account)?.verification;
+      if (known) {
+        // Google blocks this account: do not spend a prompt on it until it is verified.
+        blocked = true;
+        this.events.emit('error', { code: VERIFICATION_CODE, message: known.message }, t.msg.id, { verificationUrl: known.url });
+      }
+      const proc = blocked ? null : await this.connect();
+      if (proc && !t.stop) {
         this.addPrompt(t, proc, t.msg);
         // The turn lasts until every prompt sent in it has returned.
         for (let p = first(t.prompts); p; p = first(t.prompts)) {
@@ -305,6 +318,14 @@ export class Session {
     }
     clearTimeout(timer);
     clearTimeout(t.killTimer);
+    if (!blocked && !t.stop && isVerificationReply(t.raw)) {
+      // agy answered with only "⚠ Verification Required" (and end_turn): that is a failure.
+      blocked = true;
+      const logs = await scanAgyLogs(home, logSnap).catch(() => ({ urls: [] as string[], message: null }));
+      const v = await accounts.markVerificationRequired(this.account, { message: logs.message, url: [...logs.urls, ...t.links][0] ?? null });
+      if (v) this.events.emit('error', { code: VERIFICATION_CODE, message: v.message }, t.msg.id, { verificationUrl: v.url });
+    }
+    if (blocked) stopReason = 'error';
     if (t.stop) stopReason = t.stop;
     await accounts.syncSecrets(redactor).catch(() => undefined);
     const tail = t.text.flush();
@@ -333,9 +354,11 @@ export class Session {
   private onUpdate(u: Json): void {
     const t = this.turn;
     if (!t) return;
+    if (t.links.length < 20 && t.raw.length < 4096 && u.sessionUpdate !== 'agent_thought_chunk') for (const l of findVerificationUrls(JSON.stringify(u))) if (!t.links.includes(l)) t.links.push(l);
     if (u.sessionUpdate === 'agent_message_chunk') {
       const c = u.content as Json | undefined;
       if (c?.type !== 'text' || typeof c.text !== 'string') return;
+      if (t.raw.length < 4096) t.raw += c.text;
       const safe = t.text.push(c.text);
       if (safe) this.events.emit('text.delta', { text: safe }, t.msg.id);
     } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
@@ -465,7 +488,7 @@ export class SessionManager {
       if (this.countOn(account) >= cfg.maxSessionsPerAccount) throw full('MAX_SESSIONS_PER_ACCOUNT reached for this account');
     } else {
       const usable = accounts.usable();
-      if (usable.length === 0) throw new AccountError('no signed-in agy account is available (run add-account in the container)', 503, 'no_account_available');
+      if (usable.length === 0) throw accounts.noneUsable();
       const free = usable
         .filter((a) => this.countOn(a.id) < cfg.maxSessionsPerAccount)
         .sort((a, b) => this.countOn(a.id) - this.countOn(b.id) || (a.lastUsedAt ?? '').localeCompare(b.lastUsedAt ?? ''));
