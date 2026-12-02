@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createRunTmp, sweepRunTmp } from '../src/proc.js';
 import { spawnRunner } from '../src/runner.js';
 import { sleep, tempDir } from './helpers.js';
 
@@ -12,6 +13,11 @@ const args = process.argv.slice(2);
 const mode = process.env.FAKE_MODE;
 if (mode === 'ok') {
   process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: 'hi ' + args.join(' '), cwd: process.cwd() }));
+  process.exit(0);
+}
+if (mode === 'tmp') {
+  fs.writeFileSync(require('node:path').join(process.env.TMPDIR, 'x.txt'), 'x');
+  process.stdout.write(JSON.stringify({ tmp: process.env.TMPDIR, temp: process.env.TEMP }));
   process.exit(0);
 }
 if (mode === 'hang') {
@@ -82,5 +88,32 @@ describe('spawnRunner', () => {
     const r = await spawnRunner(path.join(dir, 'does-not-exist'))({ args: [], cwd: dir, env: process.env, timeoutMs: 5000, signal: new AbortController().signal });
     expect(r.exitCode).toBeNull();
     expect(r.stderr).toMatch(/failed to start agy/);
+  });
+});
+
+describe('private agy temp dir', () => {
+  let dir: string;
+  let cleanup: () => void;
+  beforeEach(() => ({ dir, cleanup } = tempDir()));
+  afterEach(() => cleanup());
+
+  it('spawnRunner points TMPDIR/TEMP at a fresh folder and removes it afterwards', async () => {
+    const script = path.join(dir, 'fake-agy.cjs');
+    writeFileSync(script, FAKE_AGY);
+    const run = spawnRunner(process.execPath, [script], 500);
+    const r = await run({ args: [], cwd: dir, env: { ...process.env, FAKE_MODE: 'tmp' }, timeoutMs: 10_000, signal: new AbortController().signal });
+    const out = JSON.parse(r.stdout) as { tmp: string; temp: string };
+    expect(path.basename(out.tmp)).toMatch(/^agygw-run-/);
+    expect(out.temp).toBe(out.tmp);
+    expect(existsSync(out.tmp)).toBe(false);
+  });
+
+  it('sweepRunTmp removes leftovers and nothing else', () => {
+    const a = createRunTmp('left-1', dir);
+    writeFileSync(path.join(a.dir, 'f'), 'x');
+    writeFileSync(path.join(dir, 'other.txt'), 'keep');
+    expect(sweepRunTmp(dir)).toBe(1);
+    expect(existsSync(a.dir)).toBe(false);
+    expect(existsSync(path.join(dir, 'other.txt'))).toBe(true);
   });
 });

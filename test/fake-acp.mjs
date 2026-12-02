@@ -9,6 +9,8 @@
 //   ARTIFACT    write out/result.txt (containing a path) and out/pic.png
 //   SPAWN       start a long-running grandchild and write its pid to spawned.pid
 //   HISTORY     reply with the number of earlier prompts in this conversation
+//   TMPDIR      like agy, write into the temp dir without asking: write tmp.txt there and write
+//               the temp dir path to tmpdir.txt in the cwd
 //   CRASH       exit the process in the middle of the turn
 //   WRITE <p>   like agy on Linux: announce an edit of <p> (locations + rawInput), ask permission,
 //               write the file only if allowed; when denied, end the turn with no text at all
@@ -183,6 +185,13 @@ async function prompt(id, p) {
     const secret = `ya29.${'Z'.repeat(40)}`;
     const all = `Saved [total.txt](${url}) and token ${secret} done.`;
     for (let i = 0; i < all.length; i += 7) chunk(sessionId, all.slice(i, i + 7));
+    return finish('end_turn');
+  }
+  if (/TMPDIR/.test(text)) {
+    const t = process.env.TMPDIR ?? '/tmp';
+    writeFileSync(path.join(t, 'tmp.txt'), 'x');
+    writeFileSync(path.join(cwd, 'tmpdir.txt'), t);
+    chunk(sessionId, 'wrote tmp');
     return finish('end_turn');
   }
   if (/HISTORY/.test(text)) {

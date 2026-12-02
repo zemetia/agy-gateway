@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { acpRunner } from '../src/acp-runner.js';
@@ -31,6 +32,18 @@ describe('task engine "acp" (agy acp mocked)', () => {
     const r = await run('hi');
     expect(r).toMatchObject({ exitCode: 0, timedOut: false, cancelled: false });
     expect(parseAgyJson(r.stdout)).toMatchObject({ status: 'SUCCESS', response: 'Hello world', usage: { totalTokens: 15 }, stop_reason: 'end_turn' });
+  });
+
+  it('agy gets a private temp dir per process, removed when it exits', async () => {
+    const r1 = await run('TMPDIR');
+    const t1 = readFileSync(path.join(dir, 'task', 'tmpdir.txt'), 'utf8');
+    await run('TMPDIR');
+    const t2 = readFileSync(path.join(dir, 'task', 'tmpdir.txt'), 'utf8');
+    expect(parseAgyJson(r1.stdout)!.response).toBe('wrote tmp');
+    expect(path.basename(t1)).toMatch(/^agygw-run-/);
+    expect(t1).not.toBe(t2);
+    expect(path.resolve(t1)).not.toBe(path.resolve(tmpdir()));
+    await until(() => !existsSync(t1) && !existsSync(t2));
   });
 
   it('denies permission requests', async () => {

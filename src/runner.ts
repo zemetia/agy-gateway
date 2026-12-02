@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { killTree, reapTagged, RUN_ENV } from './proc.js';
+import { createRunTmp, killTree, reapTagged, RUN_ENV } from './proc.js';
 
 export type RunRequest = {
   /** Command line for `agy -p` (print engine). */
@@ -36,9 +36,11 @@ export function spawnRunner(command: string, prefixArgs: string[] = [], killGrac
   return (req) =>
     new Promise<RunResult>((resolve) => {
       const runId = randomUUID();
+      // agy writes into its temp dir without asking: give it a private one (see createRunTmp).
+      const tmp = createRunTmp(runId);
       const child = spawn(command, [...prefixArgs, ...req.args], {
         cwd: req.cwd,
-        env: { ...req.env, [RUN_ENV]: runId },
+        env: { ...req.env, ...tmp.env, [RUN_ENV]: runId },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
@@ -82,6 +84,7 @@ export function spawnRunner(command: string, prefixArgs: string[] = [], killGrac
         clearTimeout(timer);
         req.signal.removeEventListener('abort', onAbort);
         reapTagged(runId);
+        tmp.remove();
         if (killTimer) clearTimeout(killTimer);
         if (err) stderr += `\n[gateway] failed to start agy: ${err.message}`;
         resolve({ exitCode, signal, stdout, stderr, timedOut, cancelled });

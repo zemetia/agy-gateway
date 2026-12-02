@@ -3,6 +3,7 @@ import { AccountRegistry, defaultExec } from './accounts.js';
 import { acpRunner } from './acp-runner.js';
 import { buildApp } from './app.js';
 import { createRedactor, loadConfig } from './config.js';
+import { sweepRunTmp } from './proc.js';
 import { spawnRunner } from './runner.js';
 import { SessionManager } from './sessions.js';
 import { Slots } from './slots.js';
@@ -10,6 +11,8 @@ import { TaskManager } from './tasks.js';
 
 async function main() {
   const cfg = loadConfig();
+  // Private agy temp folders left by a previous process (see createRunTmp).
+  sweepRunTmp();
   const redactor = createRedactor(cfg);
   const accounts = new AccountRegistry({
     accountsDir: cfg.accountsDir,

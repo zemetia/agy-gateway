@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { PermissionDecision } from './permissions.js';
-import { killTree, reapTagged, RUN_ENV } from './proc.js';
+import { createRunTmp, killTree, reapTagged, RUN_ENV } from './proc.js';
 
 export class AcpError extends Error {
   constructor(
@@ -39,10 +39,12 @@ export class AcpProcess {
     private readonly opts: AcpSpawn,
     private readonly h: AcpHandlers,
   ) {
+    // agy writes into its temp dir without asking: give it a private one (see createRunTmp).
+    const tmp = createRunTmp(this.runId);
     // Never --dangerously-skip-permissions here: permission requests are answered by the gateway.
     this.child = spawn(opts.command, [...(opts.prefixArgs ?? []), 'acp', '--disable-telemetry'], {
       cwd: opts.cwd,
-      env: { ...opts.env, [RUN_ENV]: this.runId },
+      env: { ...opts.env, ...tmp.env, [RUN_ENV]: this.runId },
       stdio: ['pipe', 'pipe', 'ignore'],
       detached: process.platform !== 'win32',
       windowsHide: true,
@@ -55,6 +57,7 @@ export class AcpProcess {
         this.exited = true;
         // Anything agy started and left behind goes with it.
         if (process.platform !== 'win32') killTree(this.child, 'SIGKILL', this.runId);
+        tmp.remove();
         this.child.stdout!.destroy();
         for (const c of this.calls.values()) {
           clearTimeout(c.timer);
