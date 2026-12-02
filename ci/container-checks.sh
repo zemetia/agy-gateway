@@ -177,6 +177,12 @@ echo "$evs" | grep -q '"decision":"allowed"' || fail "no allowed permission even
 echo "$evs" | grep -q '"code":"tool_denied"' || fail "no tool_denied error after the denied write: $evs"
 curl -fsS -X DELETE "${AUTH[@]}" "$G/v1/sessions/$sid" >/dev/null
 ok "writes: out/ allowed (artifact), another account's HOME denied (tool_denied, nothing written)"
+# File store: the closed session's files stay on the agy-files volume, with the library link.
+fapp=$(curl -fsS "${AUTH[@]}" "$G/v1/files" | jq -r .app)
+docker exec gw-stub test -f "/data/files/$fapp/sessions/$sid/out/total.txt" || fail "session files not kept in the file store after close"
+docker exec gw-stub test -L "/data/files/$fapp/sessions/$sid/library" || fail "no library link in the run folder"
+curl -fsS "${AUTH[@]}" "$G/v1/files?path=sessions/$sid/out" | jq -e '[.entries[].name] | index("total.txt") != null' >/dev/null || fail "file store listing"
+ok "file store: /data/files/$fapp/sessions/<id>/out kept after close, library link, listing"
 
 # "Verification Required": agy answers only that header and logs Google's error (with the link)
 # to its own log under the account HOME. The turn must fail, the account must be marked with the

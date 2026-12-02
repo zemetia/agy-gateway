@@ -106,7 +106,7 @@ describe('sessions over HTTP, WebSocket and SSE', () => {
     expect((await fetch(`${base}/v1/sessions/${body.id}/events`, { headers: authB })).status).toBe(404);
     await expect(connect(body.id, authB)).rejects.toMatchObject({ status: 404 });
     const del = await fetch(`${base}/v1/sessions/${body.id}`, { method: 'DELETE', headers: authA });
-    expect(await del.json()).toEqual({ id: body.id, closed: true });
+    expect(await del.json()).toMatchObject({ id: body.id, closed: true, filesDeleted: false, folder: `sessions/${body.id}` });
     expect((await fetch(`${base}/v1/sessions/${body.id}`, { headers: authA })).status).toBe(404);
   });
 

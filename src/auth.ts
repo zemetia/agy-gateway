@@ -9,9 +9,20 @@ const digest = (s: string) => createHash('sha256').update(s, 'utf8').digest();
  */
 export class TokenAuth {
   private readonly digests: Buffer[];
+  private readonly apps = new Map<string, string>();
 
-  constructor(tokens: string[]) {
+  /** names[i]: the app name of tokens[i] (`name:token` in AGY_GATEWAY_TOKENS), or null. */
+  constructor(tokens: string[], names: (string | null)[] = []) {
     this.digests = tokens.map(digest);
+    this.digests.forEach((d, i) => {
+      const owner = ownerIdFromDigest(d);
+      this.apps.set(owner, names[i] ?? `token-${owner.slice(0, 8)}`);
+    });
+  }
+
+  /** The app folder of an owner: the token's name, or token-<8 hex> for a plain token. */
+  appOf(ownerId: string): string {
+    return this.apps.get(ownerId) ?? `token-${ownerId.slice(0, 8)}`;
   }
 
   /** Returns a stable, non-secret owner id for the token, or null if it is not valid. */

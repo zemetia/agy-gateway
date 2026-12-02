@@ -33,6 +33,8 @@ export class WorkspacePolicy {
   constructor(
     private readonly root: string,
     private readonly writable: string[] = ['in', 'out'],
+    /** Extra folders the AI may read but never write (the app library). */
+    private readonly readOnly: string[] = [],
   ) {}
 
   /** Remembers what tool_call / tool_call_update said about each call (kind, locations, rawInput). */
@@ -66,7 +68,17 @@ export class WorkspacePolicy {
     const root = await (this.rootReal ??= realpath(this.root).catch(() => path.resolve(this.root)));
     const rel: string[] = [];
     for (const p of raw) {
-      const r = await resolveInside(root, this.root, p);
+      let r = await resolveInside(root, this.root, p);
+      if (r === null && READ_KINDS.has(kind)) {
+        for (const ro of this.readOnly) {
+          const roReal = await realpath(ro).catch(() => null);
+          const x = roReal ? await resolveInside(roReal, this.root, p) : null;
+          if (x !== null) {
+            r = x === '.' ? 'library' : 'library/' + x;
+            break;
+          }
+        }
+      }
       if (r === null) return deny('a path is outside the run folder', rel);
       rel.push(r);
       if (WRITE_KINDS.has(kind)) {

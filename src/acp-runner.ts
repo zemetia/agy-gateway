@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { AcpError, AcpProcess, type Json } from './acp.js';
 import type { Runner, RunResult } from './runner.js';
 import { WorkspacePolicy } from './permissions.js';
@@ -29,7 +30,7 @@ export function acpRunner(o: AcpRunnerOptions): Runner {
     let denied = 0;
     const links: string[] = [];
     // Writes inside the task's own in/ and out/ are allowed; everything else is denied.
-    const policy = new WorkspacePolicy(req.cwd);
+    const policy = new WorkspacePolicy(req.cwd, ['in', 'out'], [path.join(req.cwd, 'library')]);
     const permissions: { kind: string; title: string; decision: 'allowed' | 'denied'; reason: string; paths: string[] }[] = [];
     const proc = new AcpProcess(
       { command: o.command, prefixArgs: o.prefixArgs, cwd: req.cwd, env: req.env, killGraceMs: o.killGraceMs },

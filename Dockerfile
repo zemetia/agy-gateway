@@ -49,10 +49,10 @@ COPY --from=build --chown=root:root /app/node_modules ./node_modules
 COPY --from=build --chown=root:root /app/dist ./dist
 COPY --chown=root:root package.json ./
 
-# Non-root: the built-in "node" user (uid 1000) owns only the two data volumes.
-RUN mkdir -p /workspace /data/accounts \
+# Non-root: the built-in "node" user (uid 1000) owns only the data volumes.
+RUN mkdir -p /workspace /data/accounts /data/files \
  && chown -R node:node /workspace /data \
- && chmod 0700 /data/accounts
+ && chmod 0700 /data/accounts /data/files
 
 # AGY_CLI_FORCE_FILE_TOKEN_STORAGE: no keyring daemon in a container, so agy keeps its tokens
 #   in files under each account's HOME (= the accounts volume).
@@ -62,12 +62,13 @@ ENV NODE_ENV=production \
     PORT=8080 \
     WORKSPACE_DIR=/workspace \
     ACCOUNTS_DIR=/data/accounts \
+    FILES_DIR=/data/files \
     AGY_BIN=/usr/local/bin/agy \
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 
 USER node
-VOLUME ["/workspace", "/data/accounts"]
+VOLUME ["/workspace", "/data/accounts", "/data/files"]
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

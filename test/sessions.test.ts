@@ -207,7 +207,7 @@ describe('sessions (agy acp mocked)', () => {
     const child = Number(readFileSync(pidFile, 'utf8'));
     const agy = s.pid!;
     expect(alive(child)).toBe(true);
-    await s.close('test');
+    await s.close('test', true);
     await until(() => !alive(agy) && !alive(child), 5000);
     expect(existsSync(s.dir)).toBe(false);
     expect(ev.at(-1)).toMatchObject({ type: 'status', data: { state: 'closed', reason: 'test' } });

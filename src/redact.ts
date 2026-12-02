@@ -290,8 +290,13 @@ export class Redactor {
       const a = ci ? norm.toLowerCase() : norm;
       const b = ci ? root.toLowerCase() : root;
       if (!a.startsWith(`${b}/`)) continue;
-      const rest = new RegExp(`^/(?:tasks|sessions)/${UUID}(/.*)?$`, 'is').exec(norm.slice(root.length));
-      if (!rest) break;
+      // Run folders: <root>/tasks/<id> (old layout), <root>/<app>/tasks/<date>/<id>,
+      // <root>/<app>/sessions/<id>; the app library becomes library/...
+      const tail = norm.slice(root.length);
+      const rest =
+        new RegExp(`^(?:/[a-z0-9][a-z0-9-]{0,39})?/(?:tasks(?:/\\d{4}-\\d{2}-\\d{2})?|sessions)/${UUID}(/.*)?$`, 'is').exec(tail) ??
+        /^\/[a-z0-9][a-z0-9-]{0,39}(\/library(?:\/.*)?)$/is.exec(tail);
+      if (!rest) continue;
       const rel = (rest[1] ?? '').replace(/^\//, '');
       if (rel.split('/').includes('..')) break;
       return rel === '' ? '.' : this.apply(rel, this.spans(rel, true, { ...mode, paths: false }));

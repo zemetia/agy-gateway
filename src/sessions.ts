@@ -10,6 +10,7 @@ import { listArtifacts, uniqueName } from './files.js';
 import type { Redactor, StreamRedactor } from './redact.js';
 import { WorkspacePolicy, type PermissionDecision } from './permissions.js';
 import type { Slots } from './slots.js';
+import { FileStore } from './store.js';
 import { findVerificationUrls, isVerificationReply, scanAgyLogs, snapshotAgyLogs, VERIFICATION_CODE } from './verification.js';
 import { composePrompt, type InputFile } from './tasks.js';
 
@@ -45,12 +46,14 @@ type Turn = {
   denied: { kind: string; reason: string; title: string } | null;
 };
 
-export type CreateSession = { ownerId: string; account?: string; model?: string; effort?: string };
+export type CreateSession = { ownerId: string; app?: string; account?: string; model?: string; effort?: string };
 export type SessionDeps = {
   cfg: Config;
   accounts: AccountRegistry;
   redactor: Redactor;
   slots: Slots;
+  /** The file store (default: built from cfg). */
+  store?: FileStore;
   /** Command to run instead of cfg.agyBin (tests). */
   agy?: { command: string; prefixArgs: string[] };
 };
@@ -81,15 +84,17 @@ export class Session {
   constructor(
     private readonly d: SessionDeps,
     readonly ownerId: string,
+    readonly app: string,
+    private readonly store: FileStore,
     readonly account: string,
     readonly model: string | null,
     readonly effort: string | null,
     private readonly onClosed: () => void,
   ) {
-    this.dir = path.resolve(d.cfg.workspaceDir, 'sessions', this.id);
+    this.dir = store.sessionDir(app, this.id);
     this.events = new EventLog(this.id, d.redactor, d.cfg.eventBufferMax, d.cfg.eventBufferBytes);
     // Writes inside this session's own in/ and out/ are allowed; everything else is denied.
-    this.policy = new WorkspacePolicy(this.dir);
+    this.policy = new WorkspacePolicy(this.dir, ['in', 'out'], [path.join(this.dir, 'library')]);
   }
 
   get outDir(): string {
@@ -111,6 +116,9 @@ export class Session {
   view() {
     return {
       id: this.id,
+      app: this.app,
+      /** Run folder relative to the app folder (GET /v1/files?path=...). */
+      folder: `sessions/${this.id}`,
       state: this.state,
       account: this.account,
       model: this.model,
@@ -126,8 +134,7 @@ export class Session {
   }
 
   async start(): Promise<void> {
-    await mkdir(path.join(this.dir, 'in'), { recursive: true });
-    await mkdir(this.outDir, { recursive: true });
+    await this.store.prepareRun(this.app, this.dir);
     await this.connect();
     this.assertOpen();
     this.setState('idle');
@@ -222,6 +229,9 @@ export class Session {
     if (this.queue.length >= cfg.maxSessionQueue) throw new SessionError('session_queue_full', 503, 'too many queued messages in this session');
     const msg: Message = { id: randomUUID(), text, files: [], timeoutSec: Math.min(timeoutSec ?? cfg.defaultTimeoutSec, cfg.maxTimeoutSec) };
     if (files.length > 0) {
+      const bytes = files.reduce((n, f) => n + f.data.length, 0);
+      await this.store.assertQuota(this.app, bytes);
+      this.store.added(this.app, bytes);
       const taken = new Set((await readdir(path.join(this.dir, 'in'))).map((n) => n.toLowerCase()));
       for (const f of files) {
         const name = uniqueName(f.name, taken);
@@ -432,13 +442,16 @@ export class Session {
     return null;
   }
 
-  /** Kills the process tree, drops queued messages and deletes the workspace. */
-  close(reason: string): Promise<void> {
-    this.closing ??= this.shutdown(reason);
+  /**
+   * Kills the process tree and drops queued messages. The session's files stay in the file store
+   * (until FILES_RETENTION_DAYS) unless `deleteFiles` is set.
+   */
+  close(reason: string, deleteFiles = false): Promise<void> {
+    this.closing ??= this.shutdown(reason, deleteFiles);
     return this.closing;
   }
 
-  private async shutdown(reason: string): Promise<void> {
+  private async shutdown(reason: string, deleteFiles: boolean): Promise<void> {
     await Promise.resolve(); // let `closing` be assigned first, so nothing new starts
     if (this.turn && !this.turn.stop) this.turn.stop = 'cancelled';
     this.queue.length = 0;
@@ -447,7 +460,10 @@ export class Session {
     await this.proc?.kill();
     this.setState('closed', reason);
     this.onClosed();
-    await rm(this.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
+    if (deleteFiles || reason === 'start_failed') {
+      await rm(this.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
+      this.store.forget(this.app);
+    }
   }
 }
 
@@ -460,14 +476,29 @@ export class SessionManager {
   private readonly sessions = new Map<string, Session>();
   private timer: NodeJS.Timeout | undefined;
   private shut = false;
+  readonly store: FileStore;
 
   constructor(private readonly d: SessionDeps) {
+    const { cfg } = d;
+    this.store = d.store ?? new FileStore({ dir: cfg.filesDir, retentionDays: cfg.filesRetentionDays, maxBytesPerApp: cfg.filesMaxBytesPerApp });
     d.slots.onFree(() => {
       for (const s of [...this.sessions.values()]) if (s.waiting) s.pump();
     });
   }
 
-  /** Sessions live in memory: workspaces left by a previous gateway process are removed. */
+  dirs(): string[] {
+    return [...this.sessions.values()].map((s) => s.dir);
+  }
+  /** True while an open session uses this folder (retention cleanup must leave it alone). */
+  hasDir(dir: string): boolean {
+    for (const s of this.sessions.values()) if (path.resolve(s.dir) === path.resolve(dir)) return true;
+    return false;
+  }
+
+  /**
+   * Sessions live in memory. Their files stay in the file store; only the old-layout scratch
+   * folder under WORKSPACE_DIR is cleared.
+   */
   async init(): Promise<void> {
     const dir = path.join(this.d.cfg.workspaceDir, 'sessions');
     await rm(dir, { recursive: true, force: true });
@@ -514,7 +545,9 @@ export class SessionManager {
       if (!free[0]) throw full('MAX_SESSIONS_PER_ACCOUNT reached for every account');
       account = free[0].id;
     }
-    const s: Session = new Session(this.d, input.ownerId, account, input.model ?? cfg.defaultModel ?? null, input.effort ?? null, () => void this.sessions.delete(s.id));
+    const app = input.app ?? 'local';
+    await this.store.assertQuota(app);
+    const s: Session = new Session(this.d, input.ownerId, app, this.store, account, input.model ?? cfg.defaultModel ?? null, input.effort ?? null, () => void this.sessions.delete(s.id));
     this.sessions.set(s.id, s);
     try {
       await s.start();

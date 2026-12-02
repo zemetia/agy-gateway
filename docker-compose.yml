@@ -1,6 +1,7 @@
 # agy-gateway for Dokploy (Docker Compose service).
 # - NO published ports: the API is reachable only from containers on the shared private network.
-# - Named volumes keep agy sign-in state (per account) and task workspaces across redeploys.
+# - Named volumes keep agy sign-in state (per account) and the file store (every input and output
+#   file, per calling app) across redeploys. /workspace is scratch only.
 services:
   agy-gateway:
     build:
@@ -14,7 +15,7 @@ services:
       - "8080"
     volumes:
       - agy-accounts:/data/accounts
-      - agy-workspace:/workspace
+      - agy-files:/data/files
     networks:
       default: {}
       agy-internal:
@@ -46,7 +47,7 @@ services:
 
 volumes:
   agy-accounts:
-  agy-workspace:
+  agy-files:
 
 networks:
   # "default" (created by compose) gives agy outbound internet access to Google's APIs.

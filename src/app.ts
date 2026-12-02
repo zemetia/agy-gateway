@@ -6,6 +6,9 @@ import { z } from 'zod';
 import { ACCOUNT_ID_RE, AccountError, VerificationError, type AccountRegistry } from './accounts.js';
 import { isVerificationUrl } from './verification.js';
 import { ArtifactError, readArtifact } from './artifacts.js';
+import { StoreError } from './store.js';
+import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { RateLimiter, TokenAuth } from './auth.js';
 import type { Config } from './config.js';
 import { EVENT_VERSION, type SessionEvent } from './events.js';
@@ -18,6 +21,8 @@ import { isTaskId, QueueFullError, TaskManager, type InputFile, type TaskRecord 
 declare module 'fastify' {
   interface FastifyRequest {
     ownerId: string;
+    /** The caller's app folder in the file store. */
+    appId: string;
     /** GET /v1/accounts only: e-mail addresses stay in the response. */
     keepEmails?: boolean;
   }
@@ -26,6 +31,8 @@ declare module 'fastify' {
 export type AppDeps = { cfg: Config; tasks: TaskManager; accounts: AccountRegistry; sessions?: SessionManager; logins?: LoginManager; logStream?: NodeJS.WritableStream };
 
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+/** Library file names: flat, with an extension. */
+const LIB_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,110}\.[A-Za-z0-9]{1,8}$/;
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 /** Links the gateway builds itself; artifact names in them were already redacted (or aliased). */
 const OWN_LINK = new RegExp(
@@ -96,7 +103,8 @@ type RawUpload = { name: string; mime: string | undefined; data: Buffer };
 export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: givenLogins, logStream }: AppDeps): Promise<FastifyInstance> {
   const redactor = tasks.redactor;
   const logins = givenLogins ?? new LoginManager(accounts, redactor, { agyBin: cfg.agyBin, timeoutMs: cfg.loginTimeoutMs, killGraceMs: cfg.killGraceMs });
-  const sessions = given ?? new SessionManager({ cfg, accounts, redactor, slots: tasks.slots });
+  const sessions = given ?? new SessionManager({ cfg, accounts, redactor, slots: tasks.slots, store: tasks.store });
+  const store = tasks.store;
   if (!given) {
     await sessions.init();
     sessions.start();
@@ -139,7 +147,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
     trustProxy: false,
   });
 
-  const auth = new TokenAuth(cfg.tokens);
+  const auth = new TokenAuth(cfg.tokens, cfg.tokenNames);
   const limiter = new RateLimiter(cfg.rateLimitPerMin);
   const pruneTimer = setInterval(() => limiter.prune(), 60_000);
   pruneTimer.unref();
@@ -210,6 +218,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
     if (err instanceof VerificationError) return reply.code(409).send({ error: err.code, message: err.message, account: err.account, verificationUrl: err.verification.url });
     if (err instanceof SessionError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
     if (err instanceof ArtifactError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
+    if (err instanceof StoreError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
     if (err instanceof BadRequest) return reply.code(400).send({ error: 'invalid_request', message: err.message });
     if (err instanceof FileRejected) return reply.code(err.statusCode).send({ error: 'file_rejected', message: err.message });
     if (err instanceof QueueFullError) return reply.code(503).header('retry-after', '30').send({ error: 'queue_full', message: err.message });
@@ -247,6 +256,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
       if (retry > 0) return reply.code(429).header('retry-after', String(retry)).send({ error: 'rate_limited' });
       if (!ownerId) return reply.code(401).header('www-authenticate', 'Bearer').send({ error: 'unauthorized' });
       req.ownerId = ownerId;
+      req.appId = auth.appOf(ownerId);
     });
 
     v1.post('/tasks', async (req, reply) => {
@@ -257,6 +267,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
 
       const rec = await tasks.create({
         ownerId: req.ownerId,
+        app: req.appId,
         prompt: body.prompt,
         files,
         model,
@@ -433,7 +444,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
       const body = sSchema.parse(fields);
       const files = prepareFiles([...uploads, ...(body.files ?? []).map(decodeJsonFile)], cfg);
       if (files.length > 0 && !body.text) throw new BadRequest('files need a first message ("text")');
-      const s = await sessions.create({ ownerId: req.ownerId, account: body.account, model: resolveModel(body.model, body.tier, cfg), effort: body.effort });
+      const s = await sessions.create({ ownerId: req.ownerId, app: req.appId, account: body.account, model: resolveModel(body.model, body.tier, cfg), effort: body.effort });
       req.log.info({ sessionId: s.id, owner: req.ownerId, account: s.account }, 'session created');
       const first = body.text ? await s.send(body.text, files, 'queue', body.timeoutSec) : null;
       return reply.code(201).header('location', s.base).send({ ...s.view(), firstMessage: first, links: links(s) });
@@ -447,12 +458,95 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
       return { ...s.view(), artifacts: await s.artifacts(), links: links(s) };
     });
 
-    v1.delete<{ Params: { id: string } }>('/sessions/:id', async (req, reply) => {
+    v1.delete<{ Params: { id: string }; Querystring: { deleteFiles?: string } }>('/sessions/:id', async (req, reply) => {
       const s = findSession(req);
       if (!s) return notFound(reply);
-      await s.close('closed_by_client');
-      req.log.info({ sessionId: s.id, owner: req.ownerId }, 'session closed');
-      return { id: s.id, closed: true };
+      const del = boolish.safeParse(req.query.deleteFiles ?? false);
+      const deleteFiles = del.success && del.data;
+      await s.close('closed_by_client', deleteFiles);
+      req.log.info({ sessionId: s.id, owner: req.ownerId, deleteFiles }, 'session closed');
+      return { id: s.id, closed: true, filesDeleted: deleteFiles, folder: deleteFiles ? null : s.view().folder };
+    });
+
+    // ---- file store: the caller's own app folder only ----
+    /** True when the target is, contains, or lies inside a folder a running task / open session uses. */
+    const inUse = async (target: string) => {
+      for (const d of [...tasks.activeDirs(), ...sessions.dirs()]) {
+        const real = await realpath(d).catch(() => path.resolve(d));
+        const a = path.relative(target, real);
+        const b = path.relative(real, target);
+        if (!a.startsWith('..') && !path.isAbsolute(a)) return true;
+        if (!b.startsWith('..') && !path.isAbsolute(b)) return true;
+      }
+      return false;
+    };
+
+    /** A folder: JSON listing. A file: its content (text redacted, as for artifacts). */
+    v1.get<{ Querystring: { path?: string } }>('/files', async (req, reply) => {
+      const rel = (req.query.path ?? '').trim();
+      const listing = await store.list(req.appId, rel);
+      if (listing) {
+        const usage = await store.usage(req.appId);
+        return { app: req.appId, path: listing.path, entries: listing.entries, usage: { bytes: usage, maxBytes: cfg.filesMaxBytesPerApp } };
+      }
+      const base = await store.resolve(req.appId, '');
+      if (!base) return notFound(reply);
+      return sendArtifact(reply, redactor, base, rel.replace(/^\/+/, ''), cfg);
+    });
+
+    v1.delete<{ Querystring: { path?: string } }>('/files', async (req, reply) => {
+      const rel = (req.query.path ?? '').trim().replace(/^\/+|\/+$/g, '');
+      if (!rel) throw new BadRequest('path is required (the app folder itself cannot be deleted)');
+      const target = await store.resolve(req.appId, rel);
+      if (!target) return notFound(reply);
+      if (await inUse(target)) return reply.code(409).send({ error: 'in_use', message: 'a running task or an open session uses this folder' });
+      await rm(target, { recursive: true, force: true });
+      store.forget(req.appId);
+      req.log.info({ owner: req.ownerId, app: req.appId, path: rel }, 'files deleted');
+      return { path: rel, deleted: true };
+    });
+
+    // Library: reference files of this app. Every run sees them read-only as ./library/.
+    v1.get('/library', async (req) => {
+      const listing = await store.list(req.appId, 'library');
+      return { app: req.appId, entries: listing?.entries.filter((e) => e.type === 'file') ?? [] };
+    });
+
+    v1.get<{ Params: { name: string } }>('/library/:name', async (req, reply) => {
+      if (!LIB_NAME.test(req.params.name)) return notFound(reply);
+      await mkdir(store.libraryDir(req.appId), { recursive: true });
+      return sendArtifact(reply, redactor, store.libraryDir(req.appId), req.params.name, cfg);
+    });
+
+    v1.delete<{ Params: { name: string } }>('/library/:name', async (req, reply) => {
+      if (!LIB_NAME.test(req.params.name)) return notFound(reply);
+      const file = await store.resolve(req.appId, `library/${req.params.name}`);
+      if (!file) return notFound(reply);
+      await rm(file, { force: true });
+      store.forget(req.appId);
+      return { name: req.params.name, deleted: true };
+    });
+
+    // Raw body upload: PUT /v1/library/<name> with the file as the body (any content type).
+    v1.register(async (lib) => {
+      lib.removeAllContentTypeParsers();
+      lib.addContentTypeParser('*', { parseAs: 'buffer', bodyLimit: cfg.maxFileBytes }, (_req, body, done) => done(null, body));
+      lib.put<{ Params: { name: string }; Body: Buffer }>('/library/:name', { bodyLimit: cfg.maxFileBytes }, async (req, reply) => {
+        if (!LIB_NAME.test(req.params.name)) throw new BadRequest('library names: letters, digits, ".", "_" and "-", with an extension (max 120 characters)');
+        const data = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (data.length === 0) throw new BadRequest('empty body');
+        const mime = validateInputFile(req.params.name, req.headers['content-type'], data);
+        await store.assertQuota(req.appId, data.length);
+        const dir = store.libraryDir(req.appId);
+        await mkdir(dir, { recursive: true });
+        const file = await store.resolve(req.appId, `library/${req.params.name}`, { mustExist: false });
+        if (!file) throw new BadRequest('invalid library path');
+        const existed = await stat(file).then(() => true).catch(() => false);
+        await writeFile(file, data);
+        store.forget(req.appId);
+        req.log.info({ owner: req.ownerId, app: req.appId, name: req.params.name, size: data.length }, 'library file stored');
+        return reply.code(existed ? 200 : 201).send({ name: req.params.name, mime, size: data.length, replaced: existed });
+      });
     });
 
     v1.post<{ Params: { id: string } }>('/sessions/:id/messages', async (req, reply) => {

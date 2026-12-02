@@ -1,4 +1,5 @@
 import { readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
 import { z } from 'zod';
 import { compileExtraPattern, defaultHosts, Redactor, secretsFromEnv, workspaceRoots } from './redact.js';
 
@@ -28,6 +29,10 @@ const EnvSchema = z.object({
   MAX_CONCURRENCY_PER_ACCOUNT: int(1, 1),
 
   WORKSPACE_DIR: z.string().default('/workspace'),
+  /** Persistent file store (the agy-files volume). Default: <WORKSPACE_DIR>/files (dev). */
+  FILES_DIR: z.string().optional(),
+  FILES_RETENTION_DAYS: int(30, 0),
+  FILES_MAX_BYTES_PER_APP: int(5 * 1024 * 1024 * 1024, 0),
   MAX_CONCURRENCY: int(2, 1),
   MAX_QUEUE: int(50, 0),
   DEFAULT_TIMEOUT_SEC: int(300, 5),
@@ -75,6 +80,8 @@ export type Config = {
   port: number;
   logLevel: z.infer<typeof EnvSchema>['LOG_LEVEL'];
   tokens: string[];
+  /** App name per token (same order as tokens; null = plain token, gets token-<id>). */
+  tokenNames: (string | null)[];
   agyBin: string;
   defaultModel: string | undefined;
   allowedModels: string[];
@@ -88,6 +95,9 @@ export type Config = {
   accountSelection: 'default' | 'round-robin';
   maxConcurrencyPerAccount: number;
   workspaceDir: string;
+  filesDir: string;
+  filesRetentionDays: number;
+  filesMaxBytesPerApp: number;
   maxConcurrency: number;
   maxQueue: number;
   defaultTimeoutSec: number;
@@ -132,14 +142,15 @@ const list = (v: string) =>
 
 /** The one redactor of a gateway process: built from the config and the process environment. */
 export function createRedactor(cfg: Config, env: NodeJS.ProcessEnv = process.env): Redactor {
-  let real: string | undefined;
-  try {
-    real = realpathSync(cfg.workspaceDir);
-  } catch {
-    real = undefined;
-  }
+  const real = (d: string) => {
+    try {
+      return realpathSync(d);
+    } catch {
+      return undefined;
+    }
+  };
   return new Redactor({
-    workspaceDirs: workspaceRoots(cfg.workspaceDir, real),
+    workspaceDirs: [...new Set([...workspaceRoots(cfg.filesDir, real(cfg.filesDir)), ...workspaceRoots(cfg.workspaceDir, real(cfg.workspaceDir))])],
     secrets: secretsFromEnv(cfg.tokens, env),
     hosts: defaultHosts(cfg.redactHosts),
     extraPatterns: cfg.redactExtraPatterns,
@@ -153,7 +164,25 @@ export function readSecretEnv(env: NodeJS.ProcessEnv, name: string): string | un
   return env[name];
 }
 
+/** `name:token` entries name the calling app (a-z, 0-9, hyphen; 1-40 chars); plain tokens work too. */
+export function parseTokenEntries(raw: string | undefined): { token: string; name: string | null }[] {
+  const seen = new Set<string>();
+  const out: { token: string; name: string | null }[] = [];
+  for (const item of parseTokensRaw(raw)) {
+    const m = /^([a-z0-9][a-z0-9-]{0,39}):(\S+)$/.exec(item);
+    const token = m ? m[2]! : item;
+    if (seen.has(token)) continue;
+    seen.add(token);
+    out.push({ token, name: m ? m[1]! : null });
+  }
+  return out;
+}
+
 export function parseTokens(raw: string | undefined): string[] {
+  return parseTokenEntries(raw).map((x) => x.token);
+}
+
+function parseTokensRaw(raw: string | undefined): string[] {
   return [...new Set(list((raw ?? '').replace(/[\r\n]+/g, ',')))];
 }
 
@@ -162,7 +191,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const clean = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined && v !== ''));
   const e = EnvSchema.parse(clean);
 
-  const tokens = parseTokens(readSecretEnv(env, 'AGY_GATEWAY_TOKENS'));
+  const entries = parseTokenEntries(readSecretEnv(env, 'AGY_GATEWAY_TOKENS'));
+  const tokens = entries.map((x) => x.token);
   if (tokens.length === 0) {
     throw new Error('AGY_GATEWAY_TOKENS (or AGY_GATEWAY_TOKENS_FILE) must contain at least one token');
   }
@@ -188,6 +218,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: e.PORT,
     logLevel: e.LOG_LEVEL,
     tokens,
+    tokenNames: entries.map((x) => x.name),
     agyBin: e.AGY_BIN,
     defaultModel: e.AGY_DEFAULT_MODEL || undefined,
     allowedModels: list(e.AGY_ALLOWED_MODELS),
@@ -201,6 +232,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     accountSelection: e.ACCOUNT_SELECTION,
     maxConcurrencyPerAccount: e.MAX_CONCURRENCY_PER_ACCOUNT,
     workspaceDir: e.WORKSPACE_DIR,
+    filesDir: e.FILES_DIR ?? path.join(e.WORKSPACE_DIR, 'files'),
+    filesRetentionDays: e.FILES_RETENTION_DAYS,
+    filesMaxBytesPerApp: e.FILES_MAX_BYTES_PER_APP,
     maxConcurrency: e.MAX_CONCURRENCY,
     maxQueue: e.MAX_QUEUE,
     defaultTimeoutSec: Math.min(e.DEFAULT_TIMEOUT_SEC, e.MAX_TIMEOUT_SEC),

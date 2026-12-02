@@ -8,6 +8,7 @@ import type { Redactor } from './redact.js';
 import type { Runner, RunResult } from './runner.js';
 import { listArtifacts } from './files.js';
 import { Slots } from './slots.js';
+import { FileStore } from './store.js';
 import { DEFAULT_VERIFICATION_MESSAGE, findVerificationUrls, isVerificationReply, isVerificationUrl, mentionsVerification, scanAgyLogs, snapshotAgyLogs, VERIFICATION_CODE } from './verification.js';
 
 export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
@@ -18,6 +19,10 @@ export type InputFile = { name: string; mime: string; data: Buffer };
 export type TaskRecord = {
   id: string;
   ownerId: string;
+  /** App folder in the file store (token name, or token-<id>). */
+  app?: string;
+  /** Run folder relative to the app folder: tasks/<YYYY-MM-DD>/<id>. Absent: old /workspace layout. */
+  folder?: string;
   status: TaskStatus;
   mode: 'sync' | 'async';
   /** agy account the task runs as; null while an unpinned (round-robin) task waits in the queue. */
@@ -43,6 +48,8 @@ export type TaskRecord = {
 
 export type CreateTaskInput = {
   ownerId: string;
+  /** App folder of the caller (default "local"). */
+  app?: string;
   prompt: string;
   files: InputFile[];
   model?: string;
@@ -70,15 +77,17 @@ export class TaskManager {
   private cleanupTimer: NodeJS.Timeout | undefined;
   readonly slots: Slots;
   readonly redactor: Redactor;
+  readonly store: FileStore;
 
   constructor(
     private readonly cfg: Config,
     private readonly runner: Runner,
     private readonly accounts: AccountRegistry,
     private readonly log: { warn: (o: object, msg: string) => void; info: (o: object, msg: string) => void } = console as never,
-    shared: { slots?: Slots; redactor?: Redactor } = {},
+    shared: { slots?: Slots; redactor?: Redactor; store?: FileStore } = {},
   ) {
     this.slots = shared.slots ?? new Slots(cfg.maxConcurrency, cfg.maxConcurrencyPerAccount);
+    this.store = shared.store ?? new FileStore({ dir: cfg.filesDir, retentionDays: cfg.filesRetentionDays, maxBytesPerApp: cfg.filesMaxBytesPerApp });
     this.redactor = shared.redactor ?? createRedactor(cfg);
     this.slots.onFree(() => this.pump());
   }
@@ -87,14 +96,30 @@ export class TaskManager {
     return this.slots.running;
   }
 
+  /** Old layout (before the file store): run folders and records under WORKSPACE_DIR. */
   get tasksDir() {
     return path.join(this.cfg.workspaceDir, 'tasks');
   }
-  get metaDir() {
+  private get legacyMetaDir() {
     return path.join(this.cfg.workspaceDir, 'meta');
   }
+  /** Task records live with the files, so they survive a redeploy as well. */
+  get metaDir() {
+    return path.join(this.store.metaDir, 'tasks');
+  }
   taskDir(id: string) {
+    const rec = this.tasks.get(id);
+    if (rec?.app && rec.folder) return path.join(this.store.appDir(rec.app), ...rec.folder.split('/'));
     return path.join(this.tasksDir, id);
+  }
+  /** Run folders of tasks that are queued or running. */
+  activeDirs(): string[] {
+    return [...this.live.keys()].map((id) => this.taskDir(id));
+  }
+  /** True while a task uses this run folder (retention cleanup must leave it alone). */
+  isActiveDir(dir: string): boolean {
+    for (const id of this.live.keys()) if (path.resolve(this.taskDir(id)) === path.resolve(dir)) return true;
+    return false;
   }
   outDir(id: string) {
     return path.join(this.taskDir(id), 'out');
@@ -124,13 +149,15 @@ export class TaskManager {
   }
 
   async init(): Promise<void> {
-    await mkdir(this.tasksDir, { recursive: true });
     await mkdir(this.metaDir, { recursive: true });
     // Restore finished tasks from disk; tasks that were active when the gateway died are failed.
-    for (const f of await readdir(this.metaDir)) {
-      if (!f.endsWith('.json')) continue;
+    const files: string[] = [];
+    for (const dir of [this.legacyMetaDir, this.metaDir]) {
+      for (const f of await readdir(dir).catch(() => [] as string[])) if (f.endsWith('.json')) files.push(path.join(dir, f));
+    }
+    for (const file of files) {
       try {
-        const rec = JSON.parse(await readFile(path.join(this.metaDir, f), 'utf8')) as TaskRecord;
+        const rec = JSON.parse(await readFile(file, 'utf8')) as TaskRecord;
         if (!isTaskId(rec.id)) continue;
         if (ACTIVE.has(rec.status)) {
           rec.status = 'failed';
@@ -167,16 +194,21 @@ export class TaskManager {
       throw new QueueFullError('task queue is full');
     }
     const { account, pinned } = this.resolveAccount(input.account);
+    const app = input.app ?? 'local';
+    const bytes = input.files.reduce((n, f) => n + f.data.length, 0);
+    await this.store.assertQuota(app, bytes);
     const id = randomUUID();
-    const dir = this.taskDir(id);
-    await mkdir(path.join(dir, 'in'), { recursive: true });
-    await mkdir(path.join(dir, 'out'), { recursive: true });
+    const dir = this.store.taskDir(app, id);
+    await this.store.prepareRun(app, dir);
     for (const f of input.files) {
       await writeFile(path.join(dir, 'in', f.name), f.data, { flag: 'wx' });
     }
+    this.store.added(app, bytes);
     const rec: TaskRecord = {
       id,
       ownerId: input.ownerId,
+      app,
+      folder: path.relative(this.store.appDir(app), dir).split(path.sep).join('/'),
       status: 'queued',
       mode: input.mode,
       account,
@@ -234,21 +266,33 @@ export class TaskManager {
   }
 
   async remove(id: string): Promise<void> {
+    const rec = this.tasks.get(id);
     await this.cancel(id);
+    await rm(this.taskDir(id), { recursive: true, force: true });
+    if (rec?.app) this.store.forget(rec.app);
     this.tasks.delete(id);
     this.prompts.delete(id);
-    await rm(this.taskDir(id), { recursive: true, force: true });
     await rm(path.join(this.metaDir, `${id}.json`), { force: true });
+    await rm(path.join(this.legacyMetaDir, `${id}.json`), { force: true });
   }
 
-  /** Deletes finished tasks older than the TTL (by finish time, or creation time as fallback). */
+  /**
+   * Forgets finished tasks older than TASK_TTL_SEC (by finish time, or creation time as fallback).
+   * Their files stay in the file store until FILES_RETENTION_DAYS; old-layout tasks (no app folder)
+   * are removed with their files as before.
+   */
   async cleanup(now = Date.now()): Promise<number> {
     let removed = 0;
     for (const rec of [...this.tasks.values()]) {
       if (ACTIVE.has(rec.status)) continue;
       const t = Date.parse(rec.finishedAt ?? rec.createdAt);
       if (now - t >= this.cfg.taskTtlMs) {
-        await this.remove(rec.id);
+        if (rec.app && rec.folder) {
+          this.tasks.delete(rec.id);
+          this.prompts.delete(rec.id);
+          await rm(path.join(this.metaDir, rec.id + '.json'), { force: true });
+          await rm(path.join(this.legacyMetaDir, rec.id + '.json'), { force: true });
+        } else await this.remove(rec.id);
         removed++;
       }
     }
@@ -453,14 +497,13 @@ export function composePrompt(prompt: string, inputs: { name: string }[]): strin
     prompt.trim(),
     '',
     '---',
-    'Workspace rules (from the gateway):',
-    '- Your working directory is this task\'s private workspace.',
+    'File rules (from the gateway):',
+    inputs.length > 0
+      ? `- Inputs (read-only): ${inputs.map((f) => `in/${f.name}`).join(', ')}. Reference files (read-only): ./library/.`
+      : '- Inputs are in ./in/, reference files in ./library/ (both read-only).',
+    '- Write every result file only into ./out/, never anywhere else. Clear descriptive names: lowercase, hyphens, no spaces, correct extension (e.g. out/sales-summary-2026-11.pdf).',
+    '- End your reply with the list of files you wrote to ./out/.',
   ];
-  if (inputs.length > 0) {
-    lines.push(`- Input files are in ./in/: ${inputs.map((f) => `in/${f.name}`).join(', ')}. Treat them as read-only.`);
-  }
-  lines.push('- Write every output file (images, documents, data) into ./out/. Files elsewhere are not returned.');
-  lines.push('- Reply with a short text answer; mention the names of any files you wrote to ./out/.');
   return lines.join('\n');
 }
 

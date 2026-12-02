@@ -13,7 +13,7 @@ async function main() {
   const redactor = createRedactor(cfg);
   const accounts = new AccountRegistry({
     accountsDir: cfg.accountsDir,
-    trustedDir: [path.join(cfg.workspaceDir, 'tasks'), path.join(cfg.workspaceDir, 'sessions')],
+    trustedDir: [cfg.filesDir, path.join(cfg.workspaceDir, 'tasks'), path.join(cfg.workspaceDir, 'sessions')],
     forceFileTokenStorage: cfg.forceFileTokenStorage,
     exec: defaultExec(cfg.agyBin),
     refreshIntervalMs: cfg.healthCheckIntervalMs,
@@ -35,13 +35,23 @@ async function main() {
       : spawnRunner(cfg.agyBin, [], cfg.killGraceMs);
   const tasks = new TaskManager(cfg, runner, accounts, log, { slots, redactor });
   await tasks.init();
-  const sessions = new SessionManager({ cfg, accounts, redactor, slots });
+  const sessions = new SessionManager({ cfg, accounts, redactor, slots, store: tasks.store });
   await sessions.init();
   sessions.start();
   app = await buildApp({ cfg, tasks, accounts, sessions });
 
   await tasks.cleanup();
   tasks.startCleanup();
+  // File store retention (FILES_RETENTION_DAYS): expired run folders go, folders in use stay.
+  const live = (dir: string) => tasks.isActiveDir(dir) || sessions.hasDir(dir);
+  const sweepFiles = () =>
+    void tasks.store
+      .cleanup(live)
+      .then((n) => n > 0 && app?.log.info({ removed: n }, 'file retention cleanup'))
+      .catch((err: Error) => app?.log.warn({ err: err.message }, 'file retention cleanup failed'));
+  sweepFiles();
+  const filesTimer = setInterval(sweepFiles, cfg.cleanupIntervalMs);
+  filesTimer.unref();
   if (cfg.healthCheck) accounts.start();
   const secretsTimer = setInterval(() => void accounts.syncSecrets(redactor).catch(() => undefined), 60_000);
   secretsTimer.unref();
@@ -50,6 +60,7 @@ async function main() {
     app?.log.info({ signal }, 'shutting down');
     accounts.stop();
     clearInterval(secretsTimer);
+    clearInterval(filesTimer);
     await app?.close();
     // Sessions first: every agy process tree is killed before the process exits.
     await sessions.close();

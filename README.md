@@ -20,13 +20,14 @@ Gateway HTTP kecil yang membungkus **Antigravity CLI (`agy`)**, agen Gemini dari
 6. [Konfigurasi (.env)](#konfigurasi-env)
 7. [API v1](#api-v1)
 8. [Sesi interaktif: WebSocket dan SSE](#sesi-interaktif-websocket-dan-sse)
-9. [Redaksi](#redaksi)
-10. [Isolasi antar-akun](#isolasi-antar-akun)
-11. [Contoh curl](#contoh-curl)
-12. [Memanggil dari aplikasi lain](#memanggil-dari-aplikasi-lain)
-13. [Pengembangan lokal & test](#pengembangan-lokal--test)
-14. [Troubleshooting](#troubleshooting)
-15. [Hal yang belum bisa dipastikan](#hal-yang-belum-bisa-dipastikan)
+9. [Penyimpanan file (agy-files)](#penyimpanan-file-agy-files)
+10. [Redaksi](#redaksi)
+11. [Isolasi antar-akun](#isolasi-antar-akun)
+12. [Contoh curl](#contoh-curl)
+13. [Memanggil dari aplikasi lain](#memanggil-dari-aplikasi-lain)
+14. [Pengembangan lokal & test](#pengembangan-lokal--test)
+15. [Troubleshooting](#troubleshooting)
+16. [Hal yang belum bisa dipastikan](#hal-yang-belum-bisa-dipastikan)
 
 ---
 
@@ -34,8 +35,8 @@ Gateway HTTP kecil yang membungkus **Antigravity CLI (`agy`)**, agen Gemini dari
 
 ```
  zemetiash / bot WA ──HTTP/WS/SSE (Bearer)──▶ agy-gateway ──spawn──▶ agy acp   (JSON-RPC lewat stdio)
-        (jaringan privat agy-internal)            │                    cwd  = /workspace/tasks/<id>/
-                                                  │                         atau /workspace/sessions/<id>/
+        (jaringan privat agy-internal)            │                    cwd  = /data/files/<app>/tasks/<tgl>/<id>/
+                                                  │                         atau /data/files/<app>/sessions/<id>/
                                                   │                    HOME = /data/accounts/<akun>/
                                                   ├─ slot concurrency bersama (global + per akun)
                                                   ├─ antrean, timeout, stop/close, TTL cleanup
@@ -44,13 +45,13 @@ Gateway HTTP kecil yang membungkus **Antigravity CLI (`agy`)**, agen Gemini dari
 
 Setiap task:
 
-1. Mendapat ID (UUID) dan folder `/workspace/tasks/<id>/` dengan subfolder `in/` (file input) dan `out/` (file output).
-2. Prompt Anda dibungkus dengan instruksi singkat: file input ada di `./in/`, dan semua file hasil **wajib** ditulis ke `./out/`.
+1. Mendapat ID (UUID) dan folder `/data/files/<app>/tasks/<YYYY-MM-DD>/<id>/` dengan subfolder `in/` (file input), `out/` (file output), dan link `library/` (file referensi aplikasi, hanya baca). Lihat [Penyimpanan file](#penyimpanan-file-agy-files).
+2. Prompt Anda dibungkus dengan aturan singkat: input di `./in/`, referensi di `./library/`, semua file hasil **hanya** ditulis ke `./out/` dengan nama yang jelas (huruf kecil, tanda hubung, tanpa spasi, ekstensi benar), dan daftar file hasil disebut di akhir jawaban.
 3. `agy` dijalankan lewat **ACP** (`agy acp`, default `TASK_ENGINE=acp`): gateway membuka satu sesi ACP di folder task, mengirim prompt, lalu menutup prosesnya. Setiap permintaan izin dari agy (perintah shell, baca file di luar workspace, dll.) **ditolak** oleh gateway. Mesin lama `agy -p --output-format json` masih tersedia dengan `TASK_ENGINE=print` (lihat [Isolasi antar-akun](#isolasi-antar-akun) untuk alasan default-nya diganti).
 4. Jika timeout atau dibatalkan, gateway mengirim `session/cancel`; kalau agy tidak berhenti, **seluruh process tree** dibunuh (Linux: process group + semua proses yang membawa ID run di environment-nya; Windows: `taskkill /T`).
-5. Hasil berupa teks jawaban (sudah diredaksi), status, usage token, dan daftar artifact dari `out/`. Semuanya bisa dibaca lewat API sampai dihapus oleh TTL cleanup.
+5. Hasil berupa teks jawaban (sudah diredaksi), status, usage token, dan daftar artifact dari `out/`. Record task dilupakan setelah `TASK_TTL_SEC`; file-nya tetap di volume `agy-files` sampai `FILES_RETENTION_DAYS`.
 
-Setiap sesi interaktif = satu proses `agy acp` yang hidup selama sesi dibuka, dengan folder `/workspace/sessions/<id>/`. Lihat [Sesi interaktif](#sesi-interaktif-websocket-dan-sse).
+Setiap sesi interaktif = satu proses `agy acp` yang hidup selama sesi dibuka, dengan folder `/data/files/<app>/sessions/<id>/` yang tetap ada setelah sesi ditutup. Lihat [Sesi interaktif](#sesi-interaktif-websocket-dan-sse).
 
 ## Model keamanan
 
@@ -112,7 +113,7 @@ Diperiksa pada agy **1.5.20** (`agy --help`, `agy models`, dokumentasi resmi di 
 
    Buat token dengan `openssl rand -hex 32`, satu token per aplikasi.
 4. **Jangan** menambahkan domain/port di Dokploy untuk service ini. Gateway tidak perlu diekspos ke internet.
-5. Deploy. Volume `agy-accounts` (state login) dan `agy-workspace` (task) akan dibuat otomatis dan tetap ada saat redeploy.
+5. Deploy. Volume `agy-accounts` (state login) dan `agy-files` (semua file input/output per aplikasi, `/data/files`) akan dibuat otomatis dan tetap ada saat redeploy. `/workspace` sekarang hanya scratch; volume lama `agy-workspace` boleh dihapus setelah upgrade (task lama di sana tetap terbaca sampai TTL-nya habis selama volume itu masih terpasang).
 6. Login akun agy (lihat bagian berikutnya; paling mudah: `node tools/push-login.mjs main --stdout | ssh user@server docker exec -i <container> import-login main`), lalu cek:
 
    ```bash
@@ -214,7 +215,7 @@ docker exec -it <container> add-account main you@gmail.com "Akun utama"
 Skrip `add-account` akan:
 
 1. Membuat `/data/accounts/main/` (permission 700) dan `account.json` yang berisi email/label (tanpa rahasia).
-2. Menambahkan `/workspace/tasks` ke `trustedWorkspaces` agy untuk akun itu.
+2. Menambahkan `/data/files` (semua folder run) dan folder lama `/workspace/tasks`, `/workspace/sessions` ke `trustedWorkspaces` agy untuk akun itu.
 3. Menjalankan `agy` secara interaktif dengan `HOME` akun tersebut. Karena tidak ada browser, agy menampilkan URL sign-in. Buka URL itu di komputer Anda, login dengan akun Google yang dimaksud, lalu tempel kodenya kembali ke terminal. Jawab pertanyaan first-run, lalu keluar (`/exit` atau Ctrl+C).
 4. Memverifikasi login dengan `agy models`.
 
@@ -249,14 +250,17 @@ Semua variabel beserta default-nya ada di [`.env.example`](.env.example). Yang p
 
 | Variabel | Default | Keterangan |
 | --- | --- | --- |
-| `AGY_GATEWAY_TOKENS` / `_FILE` | – (wajib) | Token bearer, dipisah koma, masing-masing ≥ 32 karakter. |
+| `AGY_GATEWAY_TOKENS` / `_FILE` | – (wajib) | Token bearer, dipisah koma, masing-masing ≥ 32 karakter. Opsional `nama:token` (nama `a-z0-9-`, contoh `wa-bot:abc…,zemetiash:def…`): nama itu menjadi folder aplikasi di penyimpanan file. Token tanpa nama mendapat folder `token-<8 hex>` yang tetap. |
 | `RATE_LIMIT_PER_MIN` | 60 | Jumlah request per menit per token. |
 | `MAX_CONCURRENCY` / `MAX_CONCURRENCY_PER_ACCOUNT` | 2 / 1 | Jumlah agy yang boleh berjalan paralel. |
 | `MAX_QUEUE` | 50 | Panjang antrean. Kalau penuh, respons 503 `queue_full`. |
 | `DEFAULT_TIMEOUT_SEC` / `MAX_TIMEOUT_SEC` | 300 / 1800 | Timeout per task. Setelah lewat, seluruh process tree dibunuh. |
 | `MAX_FILE_BYTES` / `MAX_REQUEST_BYTES` / `MAX_FILES` | 10 MB / 25 MB / 10 | Batas upload. |
 | `INLINE_ARTIFACT_MAX_BYTES` | 5 MB | Total byte artifact yang boleh dikirim inline (base64) per respons. |
-| `TASK_TTL_SEC` | 86400 | Task yang sudah selesai (beserta file-nya) dihapus setelah durasi ini. |
+| `TASK_TTL_SEC` | 86400 | Record task yang sudah selesai dilupakan setelah durasi ini (file-nya tetap sampai `FILES_RETENTION_DAYS`). `DELETE /v1/tasks/:id` menghapus record dan file sekaligus. |
+| `FILES_DIR` | /data/files | Penyimpanan file (volume `agy-files`). |
+| `FILES_RETENTION_DAYS` | 30 | Folder task/sesi dihapus sekian hari setelah perubahan terakhir. `0` = simpan selamanya. Library tidak pernah dihapus otomatis. |
+| `FILES_MAX_BYTES_PER_APP` | 5 GB | Kuota per aplikasi. Upload yang melewatinya ditolak **507 `quota_exceeded`**. `0` = tanpa batas. |
 | `AGY_DEFAULT_MODEL`, `AGY_ALLOWED_MODELS`, `AGY_TIER_MODELS` | – | Model default, allowlist model, dan alias tier (`flash=…,pro=…`). |
 | `ACCOUNT_SELECTION`, `DEFAULT_ACCOUNT` | round-robin, – | Cara memilih akun. |
 | `TASK_ENGINE` | acp | `acp` (izin ditolak gateway) atau `print` (`agy -p`, mode auto agy). |
@@ -372,12 +376,27 @@ Detail dan langkah-langkahnya ada di [Login agy](#login-agy-sekali-per-akun).
 | `GET /v1/sessions/:id` | Status sesi (`state`, `turns`, `queued`, `currentTurnId`, `lastEventId`, `oldestEventId`) + daftar artifact. |
 | `POST /v1/sessions/:id/messages` | Kirim pesan: `text`, `onBusy` (`queue` default, atau `interrupt`), `timeoutSec`, `files`. Respons 202 `{turnId, handling}` dengan `handling` = `started`, `queued`, atau `interrupting`. |
 | `POST /v1/sessions/:id/stop` | Hentikan turn yang sedang jalan. Sesi tetap bisa dipakai. `{"clearQueue": true}` sekalian membuang antrean. |
-| `DELETE /v1/sessions/:id` | Tutup sesi: process tree agy dibunuh dan workspace dihapus. |
+| `DELETE /v1/sessions/:id` | Tutup sesi: process tree agy dibunuh. File sesi **tetap disimpan** (sampai `FILES_RETENTION_DAYS`); `?deleteFiles=1` menghapusnya sekalian. Respons `{closed, filesDeleted, folder}`. |
 | `GET /v1/sessions/:id/events` | Stream SSE (lihat di bawah). |
 | `GET /v1/sessions/:id/ws` | WebSocket dua arah (lihat di bawah). |
 | `GET /v1/sessions/:id/artifacts/:name` | Unduh artifact sesi (aturannya sama dengan artifact task). |
 
 Sesi milik token lain selalu 404. Error khusus sesi: `too_many_sessions` (429 per token, 503 global/per akun), `session_queue_full` (503), `session_closed` (410), `option_rejected` (400, misalnya effort `max` yang tidak ditawarkan ACP), `agy_unavailable` (502).
+
+### File dan library: ringkasan route
+
+Semua path relatif terhadap folder aplikasi pemanggil; aplikasi lain tidak pernah terlihat. Detail di [Penyimpanan file](#penyimpanan-file-agy-files).
+
+| Route | Fungsi |
+| --- | --- |
+| `GET /v1/files?path=<folder>` | Isi folder (`entries`: `name`, `path`, `type` file/dir/link, `size`, `modifiedAt`) + `usage`. Tanpa `path` = folder aplikasi. |
+| `GET /v1/files?path=<file>` | Unduh file (aturan redaksi sama dengan artifact). |
+| `DELETE /v1/files?path=<file atau folder>` | Hapus. 409 `in_use` kalau dipakai task yang berjalan atau sesi yang terbuka. |
+| `GET /v1/library` | Daftar file library. |
+| `PUT /v1/library/<nama>` | Unggah/ganti file library; body = isi file, `content-type` sesuai jenisnya (jenis file sama dengan input task). 201 baru, 200 diganti. |
+| `GET /v1/library/<nama>` / `DELETE /v1/library/<nama>` | Unduh / hapus file library. |
+
+Task dan sesi kini juga membawa `app` dan `folder` (misalnya `tasks/2026-12-02/<id>`), yang bisa dipakai langsung sebagai `path` di `/v1/files`.
 
 ### `GET /health` (tanpa auth)
 
@@ -438,7 +457,7 @@ Setiap perintah dijawab dengan frame `reply`. JSON yang rusak, field yang salah,
 ### Stop, close, queue, interrupt
 
 - **Stop** (`stop` / `POST …/stop`): turn yang sedang jalan dibatalkan dengan `session/cancel`. Proses agy dan konteks percakapan tetap ada; pesan berikutnya langsung bisa dikirim. Kalau agy tidak berhenti dalam `SESSION_STOP_GRACE_SEC`, process tree dibunuh (event `cancel_forced`), dan pesan berikutnya membuka proses baru yang melanjutkan percakapan yang sama (`session/resume`).
-- **Close** (`DELETE /v1/sessions/:id`): process tree dibunuh, antrean dibuang, workspace dihapus. Sesi juga ditutup otomatis setelah `SESSION_IDLE_SEC` tanpa pesan, `SESSION_DISCONNECT_GRACE_SEC` setelah klien terakhir putus, atau saat gateway shutdown. Dalam semua kasus tidak ada proses agy yang tertinggal.
+- **Close** (`DELETE /v1/sessions/:id`): process tree dibunuh dan antrean dibuang. File sesi tetap disimpan kecuali `?deleteFiles=1`. Sesi juga ditutup otomatis setelah `SESSION_IDLE_SEC` tanpa pesan, `SESSION_DISCONNECT_GRACE_SEC` setelah klien terakhir putus, atau saat gateway shutdown. Dalam semua kasus tidak ada proses agy yang tertinggal.
 - **Pesan saat turn masih jalan**: `onBusy: "queue"` (default) menunggu sampai turn selesai (urutan dijaga). `onBusy: "interrupt"` membatalkan turn yang jalan, lalu menjalankan pesan baru ini lebih dulu, dengan konteks percakapan tetap ada.
 - **`steer` tidak tersedia** karena agy 1.5.20 tidak terbukti mendukungnya (lihat [Fakta tentang agy](#fakta-tentang-agy-sudah-dicek)). `onBusy: "steer"` ditolak 400.
 
@@ -459,13 +478,57 @@ Task dan turn sesi berbagi slot yang sama: `MAX_CONCURRENCY` (global) dan `MAX_C
 
 Contoh klien lengkap: [`examples/ws-client.mjs`](examples/ws-client.mjs) (WebSocket, auth lewat header) dan [`examples/sse-client.mjs`](examples/sse-client.mjs) (SSE + POST, dengan reconnect).
 
+## Penyimpanan file (agy-files)
+
+Semua file yang diterima dan dibuat AI disimpan rapi di volume `agy-files` (`/data/files`), dikelompokkan per aplikasi pemanggil (nama token, lihat `AGY_GATEWAY_TOKENS`):
+
+```
+/data/files/
+├── wa-bot/                                  # satu folder per aplikasi (nama token)
+│   ├── library/                             # file referensi; AI hanya boleh membaca
+│   │   └── daftar-harga.csv
+│   ├── sessions/
+│   │   └── <sessionId>/
+│   │       ├── in/                          # file yang dikirim pemanggil
+│   │       ├── out/                         # file buatan AI
+│   │       └── library -> ../../library     # link (hanya baca)
+│   └── tasks/
+│       └── 2026-12-02/
+│           └── <taskId>/
+│               ├── in/
+│               ├── out/
+│               └── library -> …/library
+├── zemetiash/
+│   └── …
+├── token-1a2b3c4d/                          # token tanpa nama
+└── .gateway/                                # metadata gateway (record task), tidak pernah ditampilkan
+```
+
+- **Folder kerja AI** = folder run itu sendiri. AI hanya melihat `in/`, `out/`, dan `library/`; izin tulis hanya diberikan untuk `in/` dan `out/` run itu (lihat [Model keamanan](#model-keamanan)), baca untuk folder run dan library.
+- **Aturan untuk AI** ditambahkan di setiap run (pendek, sedikit token): input dari `in/`, referensi dari `library/`, hasil **hanya** ke `out/` dengan nama deskriptif (huruf kecil, tanda hubung, tanpa spasi, ekstensi benar), dan daftar file hasil di akhir jawaban.
+- **Retensi**: folder task dan sesi dihapus `FILES_RETENTION_DAYS` hari (default 30) setelah perubahan terakhir; `0` = selamanya. Folder yang sedang dipakai tidak pernah dihapus. Library tidak dihapus otomatis. Menutup sesi tidak lagi menghapus file-nya (kecuali `?deleteFiles=1`).
+- **Kuota**: `FILES_MAX_BYTES_PER_APP` (default 5 GB) per aplikasi; upload input task/sesi dan library yang melewatinya ditolak 507 `quota_exceeded`. File buatan AI tidak bisa dihentikan di tengah run, jadi kuota dicek sebelum run dimulai.
+- **Keamanan path**: setiap path dari pemanggil diresolve di dalam folder aplikasinya sendiri; `..`, path absolut, backslash, dan symlink di sepanjang jalan ditolak (404). Satu aplikasi tidak pernah bisa melihat file aplikasi lain. Path di respons selalu relatif terhadap folder aplikasi; path absolut di teks AI diubah menjadi relatif (`out/…`, `library/…`) oleh redaktor.
+
+Contoh:
+
+```bash
+# unggah file referensi, lalu task yang memakainya
+curl -X PUT -H "Authorization: Bearer $T" -H 'content-type: text/csv' --data-binary @daftar-harga.csv $GW/v1/library/daftar-harga.csv
+curl -H "Authorization: Bearer $T" -H 'content-type: application/json' $GW/v1/tasks \
+  -d '{"mode":"sync","prompt":"Buat ringkasan harga dari library/daftar-harga.csv sebagai PDF"}'
+# lihat isi folder aplikasi dan unduh hasil
+curl -H "Authorization: Bearer $T" "$GW/v1/files?path=tasks/2026-12-02"
+curl -H "Authorization: Bearer $T" -o hasil.pdf "$GW/v1/files?path=tasks/2026-12-02/<id>/out/ringkasan-harga.pdf"
+```
+
 ## Redaksi
 
 Satu redaktor pusat (`src/redact.ts`) dipakai di semua jalur keluar: `output.text` dan `error` task (sebelum disimpan), delta stream, event tool/izin/artifact, frame WS dan SSE, semua respons JSON (lapisan pengaman di hook `onSend`), baris log, artifact teks, serta nama file dan metadata. Tidak ada opsi untuk mematikannya per request.
 
 Yang disamarkan:
 
-- **Path absolut**: Linux (`/home/…`, `/etc/…`, `/data/…`), Windows (`C:\…`, `C:/…`, dengan spasi, backslash ganda di JSON), UNC (`\\server\share`, `\\?\C:\…`), `file://` termasuk yang percent-encoded (`file:///C:/Users/PT%20BUDI/…`, `C%3A`) dan berspasi. Path di dalam workspace task/sesi diubah jadi relatif (`file:///workspace/tasks/<id>/out/total.txt` → `out/total.txt`); path lain menjadi `[path]`. Regresi dari uji langsung (`output.text` berisi `file:///C:/Users/...`) ada di test.
+- **Path absolut**: Linux (`/home/…`, `/etc/…`, `/data/…`), Windows (`C:\…`, `C:/…`, dengan spasi, backslash ganda di JSON), UNC (`\\server\share`, `\\?\C:\…`), `file://` termasuk yang percent-encoded (`file:///C:/Users/PT%20BUDI/…`, `C%3A`) dan berspasi. Path di dalam workspace task/sesi diubah jadi relatif (`file:///data/files/wa-bot/tasks/2026-12-02/<id>/out/total.txt` → `out/total.txt`, library → `library/…`); path lain menjadi `[path]`. Regresi dari uji langsung (`output.text` berisi `file:///C:/Users/...`) ada di test.
 - **Kunci dan token**: Google (`AIza…`, `ya29.…`, refresh token `1//0…`, `GOCSPX-…`), GitHub (`ghp_`, `github_pat_`, …), OpenAI (`sk-…`, `sk-proj-…`), Anthropic (`sk-ant-…`), AWS (`AKIA…`/`ASIA…`, dan secret key lewat `KEY=`), Slack (`xox?-…`, webhook), GitLab, Stripe, npm, Hugging Face, JWT, header `Bearer …`, kunci privat PEM, URL database dengan kredensial (`postgres://user:pass@…`), dan nilai `KEY=`, `PASSWORD=`, `SECRET=`, `TOKEN=`, `"password": "…"`, `Authorization: …` dalam format env/JSON/YAML/header.
 - **Nilai persis**: token gateway sendiri, nilai env gateway yang namanya seperti rahasia, dan **isi file kredensial setiap akun** (dibaca ulang setiap menit dan setelah setiap run; nilai lama tetap disamarkan setelah rotasi). Juga varian JSON-escaped, URL-encoded, dan base64-nya.
 - **Jaringan**: IP privat (10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 100.64/10, IPv6 ULA/link-local, `::1`), `localhost`, nama `*.internal`, `*.local`, `*.lan`, `*.corp`, hostname container, dan `REDACT_HOSTS`.
@@ -685,6 +748,8 @@ Untuk sesi dan mesin task ACP, agy diganti dengan [`test/fake-acp.mjs`](test/fak
   Cara membereskan: buka `verificationUrl` di browser yang **login dengan akun Google yang sama**, ikuti langkahnya (atau pakai link banding di halaman itu), lalu panggil `GET /v1/accounts?refresh=1`. Refresh mengirim satu prompt kecil untuk akun yang ditandai: kalau Google masih memblokir, tanda tetap ada (dengan link terbaru); kalau tidak, tanda dihapus. Kalau `verificationUrl` `null`, jalankan `docker exec -it <c> agy-as <id>` secara interaktif: CLI agy menampilkan "Please verify your account in your browser to continue:" beserta link-nya. Pilihan lain: login dengan akun Google lain.
 - **Sesi langsung `closed` dengan `reason: "disconnected"`**: klien terakhir putus lebih lama dari `SESSION_DISCONNECT_GRACE_SEC`. Sambung ulang lebih cepat, atau naikkan nilainya.
 - **WebSocket ditolak 403**: request membawa header `Origin` (dari browser) yang tidak ada di `WS_ALLOWED_ORIGINS`.
+- **507 `quota_exceeded`**: folder aplikasi sudah memakai `FILES_MAX_BYTES_PER_APP`. Lihat pemakaian di `GET /v1/files` (`usage`), hapus yang tidak perlu dengan `DELETE /v1/files?path=…`, atau naikkan kuotanya.
+- **File hasil tidak ada di `out/`**: AI menulis ke tempat lain (ditolak, lihat event `permission`) atau tidak menulis sama sekali. Aturan file selalu ada di prompt; sebutkan nama file yang diinginkan, misalnya `simpan sebagai out/laporan-penjualan.pdf`.
 - **Pemanggil tidak bisa resolve `agy-gateway`**: pastikan pemanggil ada di network `AGY_NETWORK` yang sama.
 
 ## Hal yang belum bisa dipastikan
@@ -702,5 +767,5 @@ Untuk sesi dan mesin task ACP, agy diganti dengan [`test/fake-acp.mjs`](test/fak
 7. Kill process tree di Linux (process group + pencarian `/proc` berdasarkan ID run) sudah dibuktikan CI **dengan agy tiruan**. Belum diamati dengan agy asli yang sedang menjalankan tool sungguhan.
 8. **Sesi, WebSocket, SSE, dan mesin task ACP** sudah diuji langsung dengan agy asli **di Windows** (127.0.0.1, satu akun, login lewat keyring Windows). Di container baru diuji dengan agy tiruan, karena login sungguhan di container (penyimpanan token berbasis file, alur URL + kode) belum pernah dicoba. Secara khusus, perilaku izin (apa yang ditanyakan agy dalam mode `default`) baru diamati di Windows.
 9. **Isolasi antar-akun di level OS belum diterapkan**. Lihat [Isolasi antar-akun](#isolasi-antar-akun).
-10. Workspace trust: gateway dan `add-account` sekarang juga menambahkan `/workspace/sessions` ke `trustedWorkspaces`. Belum diamati apakah ACP di Linux memerlukannya.
+10. Workspace trust: gateway dan `add-account` sekarang menambahkan `/data/files` (dan folder lama `/workspace/sessions`) ke `trustedWorkspaces`. Belum diamati apakah ACP di Linux memerlukannya, dan apakah trust di folder induk berlaku untuk subfolder di Linux.
 11. **Link "Verification Required" di container.** Bahwa agy mencatat error Google lengkap (`VALIDATION_REQUIRED` + `validation_url`) di `cli.log` dilihat langsung di agy 1.5.21 **di Windows**; jawaban ACP/`-p` di server Linux hanya berisi judulnya. Bahwa agy di Linux juga menulis link itu ke log di HOME akun, dan apakah `agy models` sudah memicu pengecekan itu, belum dibuktikan dengan akun yang terblokir; test memakai agy tiruan. Kalau log tidak berisi link, gateway tetap menandai akun dan task/sesi tetap gagal, hanya `verificationUrl` bernilai `null`.
