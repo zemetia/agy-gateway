@@ -10,7 +10,9 @@ set -euo pipefail
 
 IMAGE="${1:?usage: $0 <image>}"
 TOKEN="ci-placeholder-token-$(openssl rand -hex 16)"
+ZTOKEN="ci-zemetia-placeholder-$(openssl rand -hex 16)"
 AUTH=(-H "Authorization: Bearer $TOKEN")
+ZAUTH=(-H "Authorization: Bearer $ZTOKEN")
 JSON=(-H 'Content-Type: application/json')
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
@@ -64,7 +66,7 @@ stub=$(mktemp -d)
 cp ci/agy-stub.sh "$stub/agy"
 cp test/fake-acp.mjs test/fake-agy-login.mjs test/fake-agy-log.mjs "$stub/"
 chmod 0755 "$stub" "$stub/agy" && chmod 0644 "$stub"/*.mjs
-docker run -d --name gw-stub "${harden[@]}" -e AGY_GATEWAY_TOKENS="$TOKEN" -e AGY_BIN=/stub/agy -e TASK_ENGINE=print \
+docker run -d --name gw-stub "${harden[@]}" -e AGY_GATEWAY_TOKENS="zemetiash:$ZTOKEN,$TOKEN" -e AGY_BIN=/stub/agy -e TASK_ENGINE=print \
   -e SESSION_STOP_GRACE_SEC=2 -e KILL_GRACE_SEC=2 -v "$stub:/stub:ro" -p 127.0.0.1:18081:8080 "$IMAGE" >/dev/null
 wait_health 18081 '.agy.installed == true' >/dev/null || { docker logs gw-stub; fail "stub container not healthy"; }
 G=http://127.0.0.1:18081
@@ -157,11 +159,17 @@ procs | grep -q 'fake-acp.mjs' || fail "stop killed the session process (it must
 ok "stop: turn cancelled, agy process still there"
 
 # File writes on Linux (agy asks before every write here): inside out/ allowed and returned as an
-# artifact; a write into another account's HOME denied, nothing written, turn ends with tool_denied.
-turns_at_least() { # <sid> <n>
+# artifact; a write into another account's HOME is denied and nothing is written. Since aa16e9c,
+# the gateway sends one follow-up so agy can still answer in text; if agy stays silent after that
+# too (STUBBORN), the turn ends with tool_denied.
+turns_at_least() { # <sid> <n> [auth_header...]
+  local sid="$1" n="$2"
+  shift 2
+  local hdrs=("$@")
+  [ "${#hdrs[@]}" -gt 0 ] || hdrs=("${AUTH[@]}")
   for _ in $(seq 1 75); do
-    v=$(curl -fsS "${AUTH[@]}" "$G/v1/sessions/$1")
-    echo "$v" | jq -e --argjson n "$2" '.turns >= $n and .state == "idle"' >/dev/null && return 0
+    v=$(curl -fsS "${hdrs[@]}" "$G/v1/sessions/$sid")
+    echo "$v" | jq -e --argjson n "$n" '.turns >= $n and .state == "idle"' >/dev/null && return 0
     sleep 0.2
   done
   return 1
@@ -169,14 +177,48 @@ turns_at_least() { # <sid> <n>
 sid=$(curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"text":"WRITE out/total.txt","account":"dev"}' $G/v1/sessions | jq -r .id)
 turns_at_least "$sid" 1 || fail "write turn did not finish"
 curl -fsS "${AUTH[@]}" "$G/v1/sessions/$sid" | jq -e '[.artifacts[].name] | index("total.txt") != null' >/dev/null || fail "write into out/ was not allowed: $(curl -fsS "${AUTH[@]}" "$G/v1/sessions/$sid")"
+
 curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"text":"WRITE /data/accounts/stub/stolen.txt"}' "$G/v1/sessions/$sid/messages" >/dev/null
 turns_at_least "$sid" 2 || fail "denied write turn did not finish"
 docker exec gw-stub test ! -e /data/accounts/stub/stolen.txt || fail "write outside the run folder went through"
 evs=$(curl -sN --max-time 2 "${AUTH[@]}" "$G/v1/sessions/$sid/events?after=0" || true)
 echo "$evs" | grep -q '"decision":"allowed"' || fail "no allowed permission event"
-echo "$evs" | grep -q '"code":"tool_denied"' || fail "no tool_denied error after the denied write: $evs"
+echo "$evs" | grep -q '"decision":"denied"' || fail "no denied permission event after the outside write: $evs"
+echo "$evs" | grep -q '"reason":"a path is outside the run folder"' || fail "missing outside-folder denial reason: $evs"
+echo "$evs" | grep -q '"status":"failed"' || fail "denied tool did not fail: $evs"
+echo "$evs" | grep -q '"text":"Hello "' || fail "missing follow-up answer after denied write: $evs"
+
+curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"text":"STUBBORN WRITE /data/accounts/stub/stolen2.txt"}' "$G/v1/sessions/$sid/messages" >/dev/null
+turns_at_least "$sid" 3 || fail "stubborn denied write turn did not finish"
+docker exec gw-stub test ! -e /data/accounts/stub/stolen2.txt || fail "stubborn write outside the run folder went through"
+evs=$(curl -sN --max-time 2 "${AUTH[@]}" "$G/v1/sessions/$sid/events?after=0" || true)
+echo "$evs" | grep -q '"code":"tool_denied"' || fail "no tool_denied error after stubborn denied write: $evs"
+
+# Unnamed token keeps capabilities OFF by default (delete/exec/fetch denied).
+curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"text":"DELETE out/total.txt"}' "$G/v1/sessions/$sid/messages" >/dev/null
+turns_at_least "$sid" 4 || fail "disabled delete turn did not finish"
+evs4=$(curl -sN --max-time 2 "${AUTH[@]}" "$G/v1/sessions/$sid/events?after=0" || true)
+echo "$evs4" | grep -q 'delete outcome: deny' || fail "unnamed token allowed delete unexpectedly: $evs4"
+
 curl -fsS -X DELETE "${AUTH[@]}" "$G/v1/sessions/$sid" >/dev/null
-ok "writes: out/ allowed (artifact), another account's HOME denied (tool_denied, nothing written)"
+ok "writes: out/ allowed (artifact), outside writes denied (follow-up + stubborn tool_denied, nothing written), capabilities OFF for plain token"
+
+# zemetiash token: capabilities ON by default, still strictly confined and SSRF-protected.
+zsid=$(curl -fsS "${ZAUTH[@]}" "${JSON[@]}" -d '{"text":"DELETE out/del.txt","account":"dev"}' $G/v1/sessions | jq -r .id)
+turns_at_least "$zsid" 1 "${ZAUTH[@]}" || fail "zemetiash delete turn did not finish"
+curl -fsS "${ZAUTH[@]}" "${JSON[@]}" -d '{"text":"EXEC ls out"}' "$G/v1/sessions/$zsid/messages" >/dev/null
+turns_at_least "$zsid" 2 "${ZAUTH[@]}" || fail "zemetiash exec turn did not finish"
+curl -fsS "${ZAUTH[@]}" "${JSON[@]}" -d '{"text":"EXEC rm ../escape.txt"}' "$G/v1/sessions/$zsid/messages" >/dev/null
+turns_at_least "$zsid" 3 "${ZAUTH[@]}" || fail "zemetiash blocked exec turn did not finish"
+curl -fsS "${ZAUTH[@]}" "${JSON[@]}" -d '{"text":"FETCH http://127.0.0.1:8080/health"}' "$G/v1/sessions/$zsid/messages" >/dev/null
+turns_at_least "$zsid" 4 "${ZAUTH[@]}" || fail "zemetiash SSRF turn did not finish"
+zevs=$(curl -sN --max-time 2 "${ZAUTH[@]}" "$G/v1/sessions/$zsid/events?after=0" || true)
+echo "$zevs" | grep -q 'delete outcome: allow' || fail "zemetiash delete in out/ not allowed: $zevs"
+echo "$zevs" | grep -q 'exec outcome: allow' || fail "zemetiash ls out not allowed: $zevs"
+echo "$zevs" | grep -q 'exec outcome: deny' || fail "zemetiash outside rm was not denied: $zevs"
+echo "$zevs" | grep -q 'fetch outcome: deny' || fail "zemetiash internal fetch was not denied: $zevs"
+curl -fsS -X DELETE "${ZAUTH[@]}" "$G/v1/sessions/$zsid" >/dev/null
+ok "zemetiash capabilities: in-workspace delete/ls allowed, outside rm and internal SSRF fetch denied"
 # File store: the closed session's files stay on the agy-files volume, with the library link.
 fapp=$(curl -fsS "${AUTH[@]}" "$G/v1/files" | jq -r .app)
 docker exec gw-stub test -f "/data/files/$fapp/sessions/$sid/out/total.txt" || fail "session files not kept in the file store after close"
