@@ -162,6 +162,7 @@ ok "stop: turn cancelled, agy process still there"
 # artifact; a write into another account's HOME is denied and nothing is written. Since aa16e9c,
 # the gateway sends one follow-up so agy can still answer in text; if agy stays silent after that
 # too (STUBBORN), the turn ends with tool_denied.
+sse_text() { sed -n 's/^data: //p' | jq -r 'select(.type == "text.delta") | .data.text' | tr -d '\n'; }
 turns_at_least() { # <sid> <n> [auth_header...]
   local sid="$1" n="$2"
   shift 2
@@ -186,7 +187,7 @@ echo "$evs" | grep -q '"decision":"allowed"' || fail "no allowed permission even
 echo "$evs" | grep -q '"decision":"denied"' || fail "no denied permission event after the outside write: $evs"
 echo "$evs" | grep -q '"reason":"a path is outside the run folder"' || fail "missing outside-folder denial reason: $evs"
 echo "$evs" | grep -q '"status":"failed"' || fail "denied tool did not fail: $evs"
-echo "$evs" | grep -q '"text":"Hello "' || fail "missing follow-up answer after denied write: $evs"
+echo "$evs" | sse_text | grep -q 'Hello world' || fail "missing follow-up answer after denied write: $evs"
 
 curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"text":"STUBBORN WRITE /data/accounts/stub/stolen2.txt"}' "$G/v1/sessions/$sid/messages" >/dev/null
 turns_at_least "$sid" 3 || fail "stubborn denied write turn did not finish"
@@ -198,7 +199,8 @@ echo "$evs" | grep -q '"code":"tool_denied"' || fail "no tool_denied error after
 curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"text":"DELETE out/total.txt"}' "$G/v1/sessions/$sid/messages" >/dev/null
 turns_at_least "$sid" 4 || fail "disabled delete turn did not finish"
 evs4=$(curl -sN --max-time 2 "${AUTH[@]}" "$G/v1/sessions/$sid/events?after=0" || true)
-echo "$evs4" | grep -q 'delete outcome: deny' || fail "unnamed token allowed delete unexpectedly: $evs4"
+echo "$evs4" | grep -q '"kind":"delete","decision":"denied"' || fail "unnamed token delete was not denied: $evs4"
+echo "$evs4" | sse_text | grep -q 'delete outcome: deny' || fail "unnamed token allowed delete unexpectedly: $evs4"
 
 curl -fsS -X DELETE "${AUTH[@]}" "$G/v1/sessions/$sid" >/dev/null
 ok "writes: out/ allowed (artifact), outside writes denied (follow-up + stubborn tool_denied, nothing written), capabilities OFF for plain token"
@@ -213,10 +215,11 @@ turns_at_least "$zsid" 3 "${ZAUTH[@]}" || fail "zemetiash blocked exec turn did 
 curl -fsS "${ZAUTH[@]}" "${JSON[@]}" -d '{"text":"FETCH http://127.0.0.1:8080/health"}' "$G/v1/sessions/$zsid/messages" >/dev/null
 turns_at_least "$zsid" 4 "${ZAUTH[@]}" || fail "zemetiash SSRF turn did not finish"
 zevs=$(curl -sN --max-time 2 "${ZAUTH[@]}" "$G/v1/sessions/$zsid/events?after=0" || true)
-echo "$zevs" | grep -q 'delete outcome: allow' || fail "zemetiash delete in out/ not allowed: $zevs"
-echo "$zevs" | grep -q 'exec outcome: allow' || fail "zemetiash ls out not allowed: $zevs"
-echo "$zevs" | grep -q 'exec outcome: deny' || fail "zemetiash outside rm was not denied: $zevs"
-echo "$zevs" | grep -q 'fetch outcome: deny' || fail "zemetiash internal fetch was not denied: $zevs"
+ztxt=$(echo "$zevs" | sse_text)
+echo "$ztxt" | grep -q 'delete outcome: allow' || fail "zemetiash delete in out/ not allowed: $zevs"
+echo "$ztxt" | grep -q 'exec outcome: allow' || fail "zemetiash ls out not allowed: $zevs"
+echo "$ztxt" | grep -q 'exec outcome: deny' || fail "zemetiash outside rm was not denied: $zevs"
+echo "$ztxt" | grep -q 'fetch outcome: deny' || fail "zemetiash internal fetch was not denied: $zevs"
 curl -fsS -X DELETE "${ZAUTH[@]}" "$G/v1/sessions/$zsid" >/dev/null
 ok "zemetiash capabilities: in-workspace delete/ls allowed, outside rm and internal SSRF fetch denied"
 # File store: the closed session's files stay on the agy-files volume, with the library link.
