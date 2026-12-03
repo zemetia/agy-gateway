@@ -27,7 +27,7 @@ export type AgyInfo = { installed: boolean | null; version: string | null; check
 export type Exec = (args: string[], env: NodeJS.ProcessEnv, timeoutMs: number) => Promise<{ code: number; stdout: string }>;
 
 /** Environment variables that must never reach an agy child process. */
-const SECRET_ENV = /^AGY_GATEWAY_|^AGY_MCP_|^AGY_TOOL_|^REDACT_|^ZEMETIA_|api[_-]?key|secret|passw|token|credential|bearer|_KEY$|_AUTH$/i;
+const SECRET_ENV = /^AGY_GATEWAY_|^AGY_ADMIN_|^AGY_MCP_|^AGY_TOOL_|^REDACT_|api[_-]?key|secret|passw|token|credential|bearer|_KEY$|_AUTH$/i;
 /** Except these, which agy itself needs or which carry no secret. */
 const CHILD_ENV_OK = /^AGY_CLI_FORCE_FILE_TOKEN_STORAGE$/;
 

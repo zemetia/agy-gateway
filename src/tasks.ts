@@ -5,6 +5,7 @@ import { AccountError, type AccountRegistry } from './accounts.js';
 import { resolveAppCapabilities, type AppCapabilities } from './capabilities.js';
 import { createRedactor, type Config } from './config.js';
 import { GATEWAY_MCP_NAME } from './gw-mcp.js';
+import { McpStore } from './mcp-store.js';
 import { listPublic, type PublicArtifact } from './artifacts.js';
 import type { Redactor } from './redact.js';
 import type { Runner, RunResult } from './runner.js';
@@ -80,17 +81,19 @@ export class TaskManager {
   readonly slots: Slots;
   readonly redactor: Redactor;
   readonly store: FileStore;
+  readonly mcpStore: McpStore;
 
   constructor(
     private readonly cfg: Config,
     private readonly runner: Runner,
     private readonly accounts: AccountRegistry,
     private readonly log: { warn: (o: object, msg: string) => void; info: (o: object, msg: string) => void } = console as never,
-    shared: { slots?: Slots; redactor?: Redactor; store?: FileStore } = {},
+    shared: { slots?: Slots; redactor?: Redactor; store?: FileStore; mcpStore?: McpStore } = {},
   ) {
     this.slots = shared.slots ?? new Slots(cfg.maxConcurrency, cfg.maxConcurrencyPerAccount);
     this.store = shared.store ?? new FileStore({ dir: cfg.filesDir, retentionDays: cfg.filesRetentionDays, maxBytesPerApp: cfg.filesMaxBytesPerApp });
     this.redactor = shared.redactor ?? createRedactor(cfg);
+    this.mcpStore = shared.mcpStore ?? new McpStore({ file: path.join(this.store.metaDir, 'mcp-servers.json'), envServers: cfg.capabilities.mcpServers, redactor: this.redactor });
     this.slots.onFree(() => this.pump());
   }
 
@@ -152,6 +155,7 @@ export class TaskManager {
 
   async init(): Promise<void> {
     await mkdir(this.metaDir, { recursive: true });
+    await this.mcpStore.init();
     // Restore finished tasks from disk; tasks that were active when the gateway died are failed.
     const files: string[] = [];
     for (const dir of [this.legacyMetaDir, this.metaDir]) {
@@ -389,7 +393,7 @@ export class TaskManager {
     await this.persist(rec);
 
     const app = rec.app ?? 'local';
-    const resolved = resolveAppCapabilities(this.cfg.capabilities, app);
+    const resolved = resolveAppCapabilities(this.cfg.capabilities, app, this.mcpStore.configs());
     const mcpNames = [
       ...(resolved.capabilities.files || resolved.capabilities.web ? [GATEWAY_MCP_NAME] : []),
       ...resolved.mcpServers.map((s) => s.name),

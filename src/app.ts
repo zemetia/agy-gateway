@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { ACCOUNT_ID_RE, AccountError, VerificationError, type AccountRegistry } from './accounts.js';
 import { isVerificationUrl } from './verification.js';
 import { ArtifactError, readArtifact } from './artifacts.js';
+import { McpStoreError, type McpStore } from './mcp-store.js';
 import { StoreError } from './store.js';
 import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -28,7 +29,7 @@ declare module 'fastify' {
   }
 }
 
-export type AppDeps = { cfg: Config; tasks: TaskManager; accounts: AccountRegistry; sessions?: SessionManager; logins?: LoginManager; logStream?: NodeJS.WritableStream };
+export type AppDeps = { cfg: Config; tasks: TaskManager; accounts: AccountRegistry; sessions?: SessionManager; logins?: LoginManager; mcpStore?: McpStore; logStream?: NodeJS.WritableStream };
 
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 /** Library file names: flat, with an extension. */
@@ -100,10 +101,11 @@ class BadRequest extends Error {}
 
 type RawUpload = { name: string; mime: string | undefined; data: Buffer };
 
-export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: givenLogins, logStream }: AppDeps): Promise<FastifyInstance> {
+export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: givenLogins, mcpStore: givenMcpStore, logStream }: AppDeps): Promise<FastifyInstance> {
   const redactor = tasks.redactor;
+  const mcpStore = givenMcpStore ?? tasks.mcpStore;
   const logins = givenLogins ?? new LoginManager(accounts, redactor, { agyBin: cfg.agyBin, timeoutMs: cfg.loginTimeoutMs, killGraceMs: cfg.killGraceMs });
-  const sessions = given ?? new SessionManager({ cfg, accounts, redactor, slots: tasks.slots, store: tasks.store });
+  const sessions = given ?? new SessionManager({ cfg, accounts, redactor, slots: tasks.slots, store: tasks.store, mcpStore });
   const store = tasks.store;
   if (!given) {
     await sessions.init();
@@ -148,6 +150,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
   });
 
   const auth = new TokenAuth(cfg.tokens, cfg.tokenNames);
+  const adminAuth = new TokenAuth(cfg.adminTokens);
   const limiter = new RateLimiter(cfg.rateLimitPerMin);
   const pruneTimer = setInterval(() => limiter.prune(), 60_000);
   pruneTimer.unref();
@@ -218,6 +221,7 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
     if (err instanceof VerificationError) return reply.code(409).send({ error: err.code, message: err.message, account: err.account, verificationUrl: err.verification.url });
     if (err instanceof SessionError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
     if (err instanceof ArtifactError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
+    if (err instanceof McpStoreError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
     if (err instanceof StoreError) return reply.code(err.statusCode).send({ error: err.code, message: err.message });
     if (err instanceof BadRequest) return reply.code(400).send({ error: 'invalid_request', message: err.message });
     if (err instanceof FileRejected) return reply.code(err.statusCode).send({ error: 'file_rejected', message: err.message });
@@ -678,6 +682,76 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
       if (s.closed) send({ v: EVENT_VERSION, type: 'reply', requestId: null, ok: false, error: { code: 'session_closed', message: 'session is closed' } });
     });
   }, { prefix: '/v1' });
+
+  // ---- admin (protected by AGY_ADMIN_TOKENS; app tokens are always rejected) ----
+  app.register(async (admin) => {
+    admin.addHook('onRequest', async (req, reply) => {
+      const q = req.query as Record<string, unknown> | undefined;
+      if (q && Object.keys(q).some((k) => QUERY_SECRET.test(k))) {
+        return reply.code(400).send({ error: 'token_in_query', message: 'send the token in the Authorization header, never in the URL' });
+      }
+      const adminId = adminAuth.verify(req.headers.authorization);
+      if (adminId) {
+        const retry = limiter.hit(`admin:${adminId}`);
+        if (retry > 0) return reply.code(429).header('retry-after', String(retry)).send({ error: 'rate_limited' });
+        req.ownerId = adminId;
+        return;
+      }
+      const appOwner = auth.verify(req.headers.authorization);
+      if (appOwner) {
+        const retry = limiter.hit(appOwner);
+        if (retry > 0) return reply.code(429).header('retry-after', String(retry)).send({ error: 'rate_limited' });
+        return reply.code(403).send({ error: 'forbidden', message: 'admin token required; app tokens cannot access admin routes' });
+      }
+      const retry = limiter.hit(`ip:${req.ip}`);
+      if (retry > 0) return reply.code(429).header('retry-after', String(retry)).send({ error: 'rate_limited' });
+      return reply.code(401).header('www-authenticate', 'Bearer').send({ error: 'unauthorized' });
+    });
+
+    admin.get('/mcp-servers', async () => ({ servers: mcpStore.list() }));
+
+    admin.get<{ Params: { name: string } }>('/mcp-servers/:name', async (req, reply) => {
+      const server = mcpStore.get(req.params.name);
+      if (!server) return notFound(reply);
+      return { server };
+    });
+
+    admin.post('/mcp-servers', async (req, reply) => {
+      const server = await mcpStore.add(req.body);
+      req.log.info({ mcpServer: server.name, type: server.type }, 'mcp server added');
+      return reply.code(201).header('location', `/v1/admin/mcp-servers/${server.name}`).send({ server });
+    });
+
+    admin.patch<{ Params: { name: string } }>('/mcp-servers/:name', async (req) => {
+      const server = await mcpStore.update(req.params.name, req.body, false);
+      req.log.info({ mcpServer: server.name, type: server.type }, 'mcp server updated');
+      return { server };
+    });
+
+    admin.put<{ Params: { name: string } }>('/mcp-servers/:name', async (req) => {
+      const server = await mcpStore.update(req.params.name, req.body, true);
+      req.log.info({ mcpServer: server.name, type: server.type }, 'mcp server replaced');
+      return { server };
+    });
+
+    admin.delete<{ Params: { name: string } }>('/mcp-servers/:name', async (req) => {
+      await mcpStore.remove(req.params.name);
+      req.log.info({ mcpServer: req.params.name }, 'mcp server removed');
+      return { name: req.params.name, deleted: true };
+    });
+
+    admin.post('/mcp-servers/test', async (req) => {
+      const result = await mcpStore.testConnect(req.body);
+      req.log.info({ mcpServer: result.name, ok: result.ok, latencyMs: result.latencyMs }, 'mcp server tested');
+      return result;
+    });
+
+    admin.post<{ Params: { name: string } }>('/mcp-servers/:name/test', async (req) => {
+      const result = await mcpStore.testConnect(req.params.name);
+      req.log.info({ mcpServer: result.name, ok: result.ok, latencyMs: result.latencyMs }, 'mcp server tested');
+      return result;
+    });
+  }, { prefix: '/v1/admin' });
 
   return app;
 }

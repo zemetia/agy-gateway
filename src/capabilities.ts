@@ -50,19 +50,25 @@ export function matchesAppRule(rule: AppRule, app: string): boolean {
   return rule === '*' || rule.has(app.toLowerCase());
 }
 
-const McpServerInputSchema = z.object({
+export function formatAppRule(rule: AppRule): string[] {
+  return rule === '*' ? ['*'] : [...rule].sort();
+}
+
+export const McpServerInputSchema = z.object({
   name: z.string().regex(SERVER_NAME_RE, 'MCP server name must match ^[a-z0-9][a-z0-9_-]{0,48}$'),
   type: z.enum(['http', 'stdio']).default('http'),
-  url: z.string().url().optional(),
-  headers: z.record(z.string(), z.string()).optional(),
+  url: z.string().trim().min(1).optional(),
+  headers: z.record(z.string().min(1), z.string()).optional(),
   bearerToken: z.string().min(1).optional(),
   bearerTokenEnv: z.string().min(1).optional(),
   bearerTokenFile: z.string().min(1).optional(),
-  command: z.string().min(1).optional(),
+  command: z.string().trim().min(1).optional(),
   args: z.array(z.string()).optional(),
-  env: z.record(z.string(), z.string()).optional(),
+  env: z.record(z.string().min(1), z.string()).optional(),
   apps: z.union([z.string(), z.array(z.string())]).optional(),
 });
+
+export type McpServerInput = z.infer<typeof McpServerInputSchema>;
 
 const interpolate = (val: string, env: NodeJS.ProcessEnv): string =>
   val.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, k: string) => {
@@ -71,11 +77,63 @@ const interpolate = (val: string, env: NodeJS.ProcessEnv): string =>
     return v;
   });
 
-export function parseMcpServers(
-  rawJson: string | undefined,
-  env: NodeJS.ProcessEnv,
-  zemetiaStudio?: { key?: string; url: string; apps: string },
-): McpServerConfig[] {
+export function resolveMcpServerInput(s: McpServerInput, env: NodeJS.ProcessEnv = process.env): McpServerConfig {
+  if (s.name === 'agygw') throw new Error('MCP server name "agygw" is reserved by the gateway');
+  const bearerSources = [s.bearerToken, s.bearerTokenEnv, s.bearerTokenFile].filter((v) => v !== undefined);
+  if (bearerSources.length > 1) {
+    throw new Error(`MCP server "${s.name}" may specify at most one of bearerToken, bearerTokenEnv, bearerTokenFile`);
+  }
+  const apps = parseAppRule(s.apps, '*');
+
+  if (s.type === 'http') {
+    if (!s.url) throw new Error(`HTTP MCP server "${s.name}" requires "url"`);
+    if (s.command || (s.args && s.args.length > 0) || s.env) {
+      throw new Error(`HTTP MCP server "${s.name}" cannot specify stdio fields (command, args, env)`);
+    }
+    const resolvedUrl = interpolate(s.url, env);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(resolvedUrl);
+    } catch {
+      throw new Error(`MCP server "${s.name}" has an invalid URL`);
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error(`MCP server "${s.name}" URL must use http or https`);
+    }
+    const headers: { name: string; value: string }[] = [];
+    for (const [k, v] of Object.entries(s.headers ?? {})) {
+      headers.push({ name: k, value: interpolate(v, env) });
+    }
+    let bearer = s.bearerToken?.trim();
+    if (s.bearerTokenFile) {
+      try {
+        bearer = readFileSync(s.bearerTokenFile, 'utf8').trim();
+      } catch {
+        throw new Error(`MCP server "${s.name}" could not read bearerTokenFile`);
+      }
+      if (!bearer) throw new Error(`MCP server "${s.name}" bearerTokenFile is empty`);
+    } else if (s.bearerTokenEnv) {
+      const ev = env[s.bearerTokenEnv]?.trim();
+      if (!ev) throw new Error(`MCP server "${s.name}" requires env var "${s.bearerTokenEnv}"`);
+      bearer = ev;
+    } else if (s.bearerToken !== undefined && !bearer) {
+      throw new Error(`MCP server "${s.name}" bearerToken cannot be empty`);
+    }
+    if (bearer && !headers.some((h) => h.name.toLowerCase() === 'authorization')) {
+      headers.push({ name: 'Authorization', value: `Bearer ${bearer}` });
+    }
+    return { name: s.name, type: 'http', url: resolvedUrl, headers, apps };
+  }
+
+  if (!s.command) throw new Error(`stdio MCP server "${s.name}" requires "command"`);
+  if (s.url || s.headers || bearerSources.length > 0) {
+    throw new Error(`stdio MCP server "${s.name}" cannot specify HTTP fields (url, headers, bearerToken)`);
+  }
+  const envList = Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value: interpolate(value, env) }));
+  return { name: s.name, type: 'stdio', command: s.command, args: s.args ?? [], env: envList, apps };
+}
+
+export function parseMcpServers(rawJson: string | undefined, env: NodeJS.ProcessEnv): McpServerConfig[] {
   const servers: McpServerConfig[] = [];
   const seen = new Set<string>();
 
@@ -95,43 +153,10 @@ export function parseMcpServers(
 
     for (const item of list) {
       const s = McpServerInputSchema.parse(item);
-      if (s.name === 'agygw') throw new Error('MCP server name "agygw" is reserved by the gateway');
       if (seen.has(s.name)) throw new Error(`duplicate MCP server "${s.name}"`);
       seen.add(s.name);
-      const apps = parseAppRule(s.apps, 'zemetiash');
-      if (s.type === 'http') {
-        if (!s.url) throw new Error(`HTTP MCP server "${s.name}" requires "url"`);
-        const headers: { name: string; value: string }[] = [];
-        for (const [k, v] of Object.entries(s.headers ?? {})) {
-          headers.push({ name: k, value: interpolate(v, env) });
-        }
-        let bearer = s.bearerToken;
-        if (s.bearerTokenFile) bearer = readFileSync(s.bearerTokenFile, 'utf8').trim();
-        else if (s.bearerTokenEnv) {
-          const ev = env[s.bearerTokenEnv];
-          if (!ev) throw new Error(`MCP server "${s.name}" requires env var "${s.bearerTokenEnv}"`);
-          bearer = ev;
-        }
-        if (bearer && !headers.some((h) => h.name.toLowerCase() === 'authorization')) {
-          headers.push({ name: 'Authorization', value: `Bearer ${bearer}` });
-        }
-        servers.push({ name: s.name, type: 'http', url: interpolate(s.url, env), headers, apps });
-      } else {
-        if (!s.command) throw new Error(`stdio MCP server "${s.name}" requires "command"`);
-        const envList = Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value: interpolate(value, env) }));
-        servers.push({ name: s.name, type: 'stdio', command: s.command, args: s.args ?? [], env: envList, apps });
-      }
+      servers.push(resolveMcpServerInput(s, env));
     }
-  }
-
-  if (zemetiaStudio?.key && !seen.has('zemetia-studio')) {
-    servers.push({
-      name: 'zemetia-studio',
-      type: 'http',
-      url: zemetiaStudio.url,
-      headers: [{ name: 'Authorization', value: `Bearer ${zemetiaStudio.key.trim()}` }],
-      apps: parseAppRule(zemetiaStudio.apps, 'zemetiash'),
-    });
   }
 
   return servers;
@@ -159,13 +184,15 @@ export function mcpSecrets(servers: McpServerConfig[]): string[] {
 export function resolveAppCapabilities(
   caps: CapabilityConfig,
   app: string,
+  mcpServersOverride?: McpServerConfig[],
 ): { capabilities: AppCapabilities; mcpServers: AcpMcpServer[] } {
   const files = matchesAppRule(caps.filesApps, app);
   const mcp = matchesAppRule(caps.mcpApps, app);
   const web = matchesAppRule(caps.webApps, app);
   const shell = matchesAppRule(caps.shellApps, app);
+  const pool = mcpServersOverride ?? caps.mcpServers;
   const mcpServers: AcpMcpServer[] = mcp
-    ? caps.mcpServers
+    ? pool
         .filter((s) => matchesAppRule(s.apps, app))
         .map(({ apps: _apps, ...rest }) => rest)
     : [];

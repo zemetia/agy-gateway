@@ -65,11 +65,11 @@ Setiap sesi interaktif = satu proses `agy acp` yang hidup selama sesi dibuka, de
 | WebSocket/SSE | Origin dicek (request dengan header `Origin` ditolak kecuali ada di `WS_ALLOWED_ORIGINS`), ukuran frame dibatasi (`WS_MAX_MESSAGE_BYTES`, lebih besar = close 1009), heartbeat ping/pong, backpressure (klien yang tertinggal lebih dari `STREAM_MAX_BUFFERED_BYTES` diputus lalu bisa lanjut dari id terakhir), dan setiap perintah lewat WS dihitung ke rate limit token yang sama. |
 | Logging | Header `authorization`/`cookie` di-redact. Token, prompt, dan isi file tidak pernah di-log. Setiap baris log juga melewati redaktor; request hanya dicatat sebagai method + pola route (tanpa query string), error tanpa stack trace. Metadata task di disk tidak menyimpan prompt. |
 | Redaksi | Satu redaktor pusat untuk semua jalur keluar: teks task, error, delta stream, event tool, WS, SSE, log, artifact teks, nama file. Tidak bisa dimatikan per request. Lihat [Redaksi](#redaksi). |
-| Rahasia ke agy | Variabel `AGY_GATEWAY_*`, `AGY_MCP_*`, `AGY_TOOL_*`, `ZEMETIA_*`, `REDACT_*`, dan semua variabel bernama seperti secret (`*_KEY`, `*TOKEN*`, `*PASSWORD*`, `*SECRET*`, …) dihapus dari environment proses agy. Key MCP eksternal juga didaftarkan ke redaktor pusat. |
+| Rahasia ke agy | Variabel `AGY_GATEWAY_*`, `AGY_ADMIN_*`, `AGY_MCP_*`, `AGY_TOOL_*`, `REDACT_*`, dan semua variabel bernama seperti secret (`*_KEY`, `*TOKEN*`, `*PASSWORD*`, `*SECRET*`, …) dihapus dari environment proses agy. Key MCP eksternal juga didaftarkan ke redaktor pusat. |
 | File input | Hanya ekstensi yang ada di allowlist (png, jpg/jpeg, webp, gif, pdf, txt, md, csv, docx, xlsx, json). MIME yang dikirim client harus cocok, dan untuk format biner magic bytes-nya diperiksa. File teks tidak boleh mengandung byte NUL. Nama file disanitasi (tanpa path, tanpa titik di depan, hanya `[A-Za-z0-9._-]`) dan dibuat unik. Ukuran dibatasi per file dan per request. |
 | Download artifact | Path traversal ditolak (`..`, path absolut, backslash, symlink, dan apa pun di luar `out/`). File dikirim sebagai `attachment` dengan `nosniff` dan CSP `sandbox`. |
 | Container | User non-root (`node`, uid 1000), `cap_drop: ALL`, `no-new-privileges`, `pids_limit`, tini sebagai PID 1, binary agy milik root dengan auto-update dimatikan. |
-| Izin tool & kapabilitas per aplikasi | Task dan sesi berjalan lewat ACP dalam mode `default` milik agy, dan setiap kapabilitas bisa dinyalakan/dimatikan per token aplikasi (default ON untuk `zemetiash`, OFF untuk yang lain): **baca** selalu diizinkan di folder run dan `library/`; **tulis** (`edit`) di `in/`/`out/` selalu diizinkan; **manajemen file** (`AGY_TOOL_FILES_APPS`: `file_list`, `file_mkdir`, `file_copy`, `file_move`, `file_delete` serta ACP `delete`/`move`) hanya di dalam `in/`/`out/` (tidak pernah `library/`, root `in`/`out`, atau di luar folder run); **MCP** (`AGY_TOOL_MCP_APPS` + `AGY_MCP_SERVERS`/`ZEMETIA_STUDIO_MCP_KEY`) melampirkan dan mengizinkan hanya MCP server untuk aplikasi itu; **web** (`AGY_TOOL_WEB_APPS`: `web_fetch`, `fetch`, `search`) hanya untuk HTTP(S) publik dengan proteksi SSRF penuh (memblokir `localhost`, IP privat/loopback/link-local/metadata, nama service Docker single-label, host internal, DNS rebinding, dan redirect ke target internal); **shell** (`AGY_TOOL_SHELL_APPS`) hanya mengizinkan perintah di allowlist (`ls`, `cat`, `head`, `tail`, `grep`, `wc`, serta `rm`/`mv`/`cp`/`mkdir` terbatas di `in/`/`out/`, `curl`/`wget` terbatas URL publik tanpa redirect) tanpa chaining/piping, tanpa `sudo`/install paket, dan tanpa `python`/`node` (karena tidak bisa dikurung di folder run tanpa sandbox OS). Setiap proses agy tetap mendapat `TMPDIR`/`TMP`/`TEMP` pribadi (`<tmp>/agygw-run-<id>`, mode 0700). `--dangerously-skip-permissions` tidak pernah dipakai untuk ACP. |
+| Izin tool & kapabilitas per aplikasi | Task dan sesi berjalan lewat ACP dalam mode `default` milik agy, dan setiap kapabilitas bisa dinyalakan/dimatikan per token aplikasi (default ON untuk `zemetiash`, OFF untuk yang lain): **baca** selalu diizinkan di folder run dan `library/`; **tulis** (`edit`) di `in/`/`out/` selalu diizinkan; **manajemen file** (`AGY_TOOL_FILES_APPS`: `file_list`, `file_mkdir`, `file_copy`, `file_move`, `file_delete` serta ACP `delete`/`move`) hanya di dalam `in/`/`out/` (tidak pernah `library/`, root `in`/`out`, atau di luar folder run); **MCP** (`AGY_TOOL_MCP_APPS` + `AGY_MCP_SERVERS` atau Admin API `/v1/admin/mcp-servers`, kosong secara default) melampirkan dan mengizinkan hanya MCP server untuk aplikasi itu; **web** (`AGY_TOOL_WEB_APPS`: `web_fetch`, `fetch`, `search`) hanya untuk HTTP(S) publik dengan proteksi SSRF penuh (memblokir `localhost`, IP privat/loopback/link-local/metadata, nama service Docker single-label, host internal, DNS rebinding, dan redirect ke target internal); **shell** (`AGY_TOOL_SHELL_APPS`) hanya mengizinkan perintah di allowlist (`ls`, `cat`, `head`, `tail`, `grep`, `wc`, serta `rm`/`mv`/`cp`/`mkdir` terbatas di `in/`/`out/`, `curl`/`wget` terbatas URL publik tanpa redirect) tanpa chaining/piping, tanpa `sudo`/install paket, dan tanpa `python`/`node` (karena tidak bisa dikurung di folder run tanpa sandbox OS). Setiap proses agy tetap mendapat `TMPDIR`/`TMP`/`TEMP` pribadi (`<tmp>/agygw-run-<id>`, mode 0700). `--dangerously-skip-permissions` tidak pernah dipakai untuk ACP. |
 
 **Risiko yang tetap ada (penting):**
 
@@ -251,6 +251,7 @@ Semua variabel beserta default-nya ada di [`.env.example`](.env.example). Yang p
 | Variabel | Default | Keterangan |
 | --- | --- | --- |
 | `AGY_GATEWAY_TOKENS` / `_FILE` | – (wajib) | Token bearer, dipisah koma, masing-masing ≥ 32 karakter. Opsional `nama:token` (nama `a-z0-9-`, contoh `wa-bot:abc…,zemetiash:def…`): nama itu menjadi folder aplikasi di penyimpanan file. Token tanpa nama mendapat folder `token-<8 hex>` yang tetap. |
+| `AGY_ADMIN_TOKENS` / `_FILE` | – | Token bearer admin terpisah (dipisah koma, ≥ 32 karakter) untuk route `/v1/admin/*` (manajemen MCP server saat runtime). Token aplikasi ditolak (403) di route admin. |
 | `RATE_LIMIT_PER_MIN` | 60 | Jumlah request per menit per token. |
 | `MAX_CONCURRENCY` / `MAX_CONCURRENCY_PER_ACCOUNT` | 2 / 1 | Jumlah agy yang boleh berjalan paralel. |
 | `MAX_QUEUE` | 50 | Panjang antrean. Kalau penuh, respons 503 `queue_full`. |
@@ -276,8 +277,7 @@ Semua variabel beserta default-nya ada di [`.env.example`](.env.example). Yang p
 | `AGY_TOOL_FILES_APPS`, `_MCP_APPS`, `_WEB_APPS`, `_SHELL_APPS` | `zemetiash` | Daftar nama aplikasi (dipisah koma, `*` untuk semua, `none` untuk mati) yang boleh memakai manajemen file (`in/`/`out/`), MCP, web fetch/search, dan shell terbatas. |
 | `AGY_SHELL_ALLOWLIST`, `AGY_SHELL_TIMEOUT_SEC` | `ls,cat,…,mkdir,curl,wget`, `30` | Allowlist perintah shell dan timeout per eksekusi (`python`/`node` tidak diizinkan secara default). |
 | `AGY_WEB_TIMEOUT_SEC`, `AGY_WEB_MAX_BYTES`, `AGY_WEB_BLOCK_HOSTS` | `20`, `2 MB`, – | Timeout, batas respons `web_fetch`, dan daftar hostname tambahan yang diblokir SSRF. |
-| `ZEMETIA_STUDIO_MCP_KEY` / `_FILE`, `_URL`, `_APPS` | –, `https://studio.zemetia.com/api/mcp`, `zemetiash` | Konfigurasi cepat Zemetia Studio MCP (key hanya diteruskan ke header MCP, tidak pernah ke env agy/log/output). |
-| `AGY_MCP_SERVERS` / `_FILE` | – | JSON array/object server MCP tambahan per aplikasi (`name`, `type`, `url`, `bearerTokenEnv`/`headers`, `apps`). |
+| `AGY_MCP_SERVERS` / `_FILE` | – (kosong) | JSON array/object server MCP eksternal (`name`, `type` `http`/`stdio`, `url` atau `command`/`args`/`env`, `bearerToken`/`bearerTokenEnv`/`bearerTokenFile`, `headers`, `apps`). Default kosong: gateway tidak membawa MCP eksternal bawaan. |
 | `AGY_NETWORK` | agy-internal | Network Docker eksternal yang dipakai bersama pemanggil. |
 
 ## API v1
@@ -402,6 +402,32 @@ Semua path relatif terhadap folder aplikasi pemanggil; aplikasi lain tidak perna
 | `GET /v1/library/<nama>` / `DELETE /v1/library/<nama>` | Unduh / hapus file library. |
 
 Task dan sesi kini juga membawa `app` dan `folder` (misalnya `tasks/2026-12-02/<id>`), yang bisa dipakai langsung sebagai `path` di `/v1/files`.
+
+### Admin MCP servers (`/v1/admin/mcp-servers`)
+
+Secara default gateway **tidak** memiliki MCP server eksternal bawaan. Pemilik dapat menambah, mengubah, menguji koneksi, dan menghapus MCP server saat runtime tanpa redeploy (tersimpan di volume data `<FILES_DIR>/.gateway/mcp-servers.json`, mode `0600`) memakai token admin (`AGY_ADMIN_TOKENS` / `AGY_ADMIN_TOKENS_FILE`).
+
+- Semua route `/v1/admin/*` wajib memakai `Authorization: Bearer <admin-token>`. Token aplikasi dari `AGY_GATEWAY_TOKENS` selalu ditolak dengan **403 `forbidden`**, dan token admin tidak bisa dipakai di route aplikasi (`/v1/tasks`, `/v1/sessions`, dll.).
+- Semua nilai rahasia (`bearerToken`, `headers`, `env`) **selalu disamarkan (`[REDACTED]`)** di respons maupun log, dan didaftarkan ke redaktor pusat agar tidak bocor di output AI.
+- Server yang berasal dari `AGY_MCP_SERVERS` / `AGY_MCP_SERVERS_FILE` bertanda `"source": "env"` dan bersifat read-only di Admin API (409 `env_managed` jika diubah/dihapus lewat API).
+
+| Route | Fungsi |
+| --- | --- |
+| `GET /v1/admin/mcp-servers` | Daftar semua MCP server (`env` + `runtime`) dengan secret tersamarkan. |
+| `GET /v1/admin/mcp-servers/:name` | Detail satu MCP server (secret tersamarkan). |
+| `POST /v1/admin/mcp-servers` | Tambah MCP server (`http` atau `stdio`) → `201`. |
+| `PATCH /v1/admin/mcp-servers/:name` | Perbarui sebagian field (`url`, `headers`, `bearerToken`, `apps`, dll.; field yang tidak dikirim tetap dipertahankan). |
+| `PUT /v1/admin/mcp-servers/:name` | Ganti seluruh konfigurasi MCP server runtime. |
+| `DELETE /v1/admin/mcp-servers/:name` | Hapus MCP server runtime (`deleted: true`). |
+| `POST /v1/admin/mcp-servers/:name/test` | Uji koneksi (`initialize` + `tools/list`) ke MCP server yang tersimpan. |
+| `POST /v1/admin/mcp-servers/test` | Uji koneksi dengan konfigurasi inline di body tanpa menyimpannya. |
+
+Field `POST /v1/admin/mcp-servers` (sama dengan elemen `AGY_MCP_SERVERS`):
+- `name`: wajib, `^[a-z0-9][a-z0-9_-]{0,48}$` (tidak boleh `agygw`).
+- `type`: `"http"` (default) atau `"stdio"`.
+- Untuk `http`: `url` (wajib, `http://` atau `https://`), opsional `headers` (`{"X-Key":"..."}`), serta maksimal satu dari `bearerToken`, `bearerTokenEnv`, `bearerTokenFile`.
+- Untuk `stdio`: `command` (wajib), opsional `args` (`string[]`) dan `env` (`Record<string, string>`).
+- `apps`: daftar aplikasi yang boleh memakainya (misalnya `["zemetiash"]`, `"*"`, atau `"none"`). Default `["*"]` (tetap dibatasi oleh `AGY_TOOL_MCP_APPS`).
 
 ### `GET /health` (tanpa auth)
 
@@ -623,6 +649,16 @@ curl -s $GW/v1/sessions/$SID/messages -H "Authorization: Bearer $TOKEN" -H 'Cont
 curl -s -X POST $GW/v1/sessions/$SID/stop -H "Authorization: Bearer $TOKEN"
 curl -sN $GW/v1/sessions/$SID/events -H "Authorization: Bearer $TOKEN" -H 'Last-Event-ID: 12'   # lanjut dari id 12
 curl -s -X DELETE $GW/v1/sessions/$SID -H "Authorization: Bearer $TOKEN"     # tutup: agy dibunuh
+
+# 10) Admin MCP servers (pakai AGY_ADMIN_TOKENS, bukan token aplikasi)
+ADMIN=<admin-token-anda>
+curl -s $GW/v1/admin/mcp-servers -H "Authorization: Bearer $ADMIN"
+curl -s -X POST $GW/v1/admin/mcp-servers -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+  -d '{"name":"my-mcp","type":"http","url":"https://mcp.example.com/mcp","bearerToken":"...","apps":["zemetiash"]}'
+curl -s -X POST $GW/v1/admin/mcp-servers/my-mcp/test -H "Authorization: Bearer $ADMIN"
+curl -s -X PATCH $GW/v1/admin/mcp-servers/my-mcp -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
+  -d '{"apps":["zemetiash","wa-bot"]}'
+curl -s -X DELETE $GW/v1/admin/mcp-servers/my-mcp -H "Authorization: Bearer $ADMIN"
 ```
 
 WebSocket dari terminal (misalnya dengan [`websocat`](https://github.com/vi/websocat)): `websocat -H "Authorization: Bearer $TOKEN" ws://agy-gateway:8080/v1/sessions/$SID/ws`, lalu ketik `{"type":"message","text":"Halo"}`.

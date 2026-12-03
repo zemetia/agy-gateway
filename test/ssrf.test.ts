@@ -74,7 +74,7 @@ describe('SSRF protection', () => {
       expect(isBlockedHostname(host, ['custom-secret-svc.example']), host).toBe(true);
     }
     expect(isBlockedHostname('example.com')).toBe(false);
-    expect(isBlockedHostname('studio.zemetia.com')).toBe(false);
+    expect(isBlockedHostname('api.example.org')).toBe(false);
   });
 
   it('rejects bad URLs, non-http schemes, embedded credentials, encoded loopback IPs, and private DNS answers', async () => {

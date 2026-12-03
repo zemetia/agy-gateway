@@ -9,6 +9,7 @@ import type { Config } from './config.js';
 import { EventLog, type SessionEvent } from './events.js';
 import { listArtifacts, uniqueName } from './files.js';
 import { GatewayMcpServer } from './gw-mcp.js';
+import type { McpStore } from './mcp-store.js';
 import type { Redactor, StreamRedactor } from './redact.js';
 import { WorkspacePolicy, type PermissionDecision } from './permissions.js';
 import type { Slots } from './slots.js';
@@ -56,6 +57,8 @@ export type SessionDeps = {
   slots: Slots;
   /** The file store (default: built from cfg). */
   store?: FileStore;
+  /** Runtime MCP server registry (optional). */
+  mcpStore?: McpStore;
   /** Command to run instead of cfg.agyBin (tests). */
   agy?: { command: string; prefixArgs: string[] };
 };
@@ -102,7 +105,7 @@ export class Session {
   ) {
     this.dir = store.sessionDir(app, this.id);
     this.events = new EventLog(this.id, d.redactor, d.cfg.eventBufferMax, d.cfg.eventBufferBytes);
-    const resolved = resolveAppCapabilities(d.cfg.capabilities, app);
+    const resolved = resolveAppCapabilities(d.cfg.capabilities, app, d.mcpStore?.configs());
     this.caps = resolved.capabilities;
     this.externalMcpServers = resolved.mcpServers;
     this.gwMcp = new GatewayMcpServer({

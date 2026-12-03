@@ -11,8 +11,10 @@ set -euo pipefail
 IMAGE="${1:?usage: $0 <image>}"
 TOKEN="ci-placeholder-token-$(openssl rand -hex 16)"
 ZTOKEN="ci-zemetia-placeholder-$(openssl rand -hex 16)"
+ATOKEN="ci-admin-placeholder-$(openssl rand -hex 16)"
 AUTH=(-H "Authorization: Bearer $TOKEN")
 ZAUTH=(-H "Authorization: Bearer $ZTOKEN")
+ADM_AUTH=(-H "Authorization: Bearer $ATOKEN")
 JSON=(-H 'Content-Type: application/json')
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
@@ -66,7 +68,7 @@ stub=$(mktemp -d)
 cp ci/agy-stub.sh "$stub/agy"
 cp test/fake-acp.mjs test/fake-agy-login.mjs test/fake-agy-log.mjs "$stub/"
 chmod 0755 "$stub" "$stub/agy" && chmod 0644 "$stub"/*.mjs
-docker run -d --name gw-stub "${harden[@]}" -e AGY_GATEWAY_TOKENS="zemetiash:$ZTOKEN,$TOKEN" -e AGY_BIN=/stub/agy -e TASK_ENGINE=print \
+docker run -d --name gw-stub "${harden[@]}" -e AGY_GATEWAY_TOKENS="zemetiash:$ZTOKEN,$TOKEN" -e AGY_ADMIN_TOKENS="$ATOKEN" -e AGY_BIN=/stub/agy -e TASK_ENGINE=print \
   -e SESSION_STOP_GRACE_SEC=2 -e KILL_GRACE_SEC=2 -v "$stub:/stub:ro" -p 127.0.0.1:18081:8080 "$IMAGE" >/dev/null
 wait_health 18081 '.agy.installed == true' >/dev/null || { docker logs gw-stub; fail "stub container not healthy"; }
 G=http://127.0.0.1:18081
@@ -127,12 +129,22 @@ curl -fsS -X DELETE "${AUTH[@]}" $G/v1/accounts/viaexec/credential | jq -e '.log
 docker exec gw-stub test ! -e /data/accounts/viaexec/.gemini/antigravity-cli/antigravity-oauth-token || fail "credential still there after logout"
 ok "logout removes the credential"
 
-# ---- a restart keeps the logins (volume-less container: same container, restarted)
+# ---- admin MCP API: default empty, app token 403, add + secret masked + survives restart
+[ "$(curl -s -o /dev/null -w '%{http_code}' "${ZAUTH[@]}" "$G/v1/admin/mcp-servers")" = 403 ] || fail "app token was not rejected on admin route"
+curl -fsS "${ADM_AUTH[@]}" "$G/v1/admin/mcp-servers" | jq -e '.servers == []' >/dev/null || fail "expected no MCP servers by default"
+mcp_add=$(curl -fsS -X POST "${ADM_AUTH[@]}" "${JSON[@]}" -d '{"name":"ci-mcp","type":"http","url":"https://mcp.example.com/mcp","bearerToken":"ci-mcp-secret-placeholder-1234"}' "$G/v1/admin/mcp-servers")
+echo "$mcp_add" | grep -q 'ci-mcp-secret-placeholder' && fail "admin API echoed raw MCP bearerToken"
+echo "$mcp_add" | jq -e '.server.name == "ci-mcp" and .server.headers.Authorization == "[REDACTED]" and .server.bearerConfigured == true' >/dev/null || fail "unexpected add response: $mcp_add"
+docker logs gw-stub 2>&1 | grep -q 'ci-mcp-secret-placeholder' && fail "MCP secret leaked to gateway logs"
+
+# ---- a restart keeps the logins and runtime MCP servers (volume-less container: same container, restarted)
 docker restart -t 20 gw-stub >/dev/null
 wait_health 18081 '.agy.installed == true' >/dev/null || fail "not healthy after restart"
 acct stub | jq -e '.loggedIn == true' >/dev/null || fail "login lost after restart"
 acct dev | jq -e '.loggedIn == true' >/dev/null || fail "device login lost after restart"
-ok "restart: accounts still signed in"
+curl -fsS "${ADM_AUTH[@]}" "$G/v1/admin/mcp-servers" | jq -e '.servers | length == 1 and .[0].name == "ci-mcp" and .[0].headers.Authorization == "[REDACTED]"' >/dev/null || fail "runtime MCP server lost or unmasked after restart"
+curl -fsS -X DELETE "${ADM_AUTH[@]}" "$G/v1/admin/mcp-servers/ci-mcp" | jq -e '.deleted == true' >/dev/null || fail "failed to delete runtime MCP server"
+ok "restart & admin MCP: logins + runtime MCP survive restart, empty by default, app token 403, secrets masked"
 
 # Task (print engine): cancel must kill the group and the setsid'd escapee.
 id=$(curl -fsS "${AUTH[@]}" "${JSON[@]}" -d '{"prompt":"wait","mode":"async"}' http://127.0.0.1:18081/v1/tasks | jq -r .id)

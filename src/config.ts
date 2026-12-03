@@ -85,8 +85,6 @@ const EnvSchema = z.object({
   AGY_WEB_TIMEOUT_SEC: int(20, 1),
   AGY_WEB_MAX_BYTES: int(2 * 1024 * 1024, 1024),
   AGY_WEB_BLOCK_HOSTS: z.string().default(''),
-  ZEMETIA_STUDIO_MCP_URL: z.string().url().default('https://studio.zemetia.com/api/mcp'),
-  ZEMETIA_STUDIO_MCP_APPS: z.string().default('zemetiash'),
 });
 
 export type Config = {
@@ -96,6 +94,8 @@ export type Config = {
   tokens: string[];
   /** App name per token (same order as tokens; null = plain token, gets token-<id>). */
   tokenNames: (string | null)[];
+  /** Optional admin bearer tokens (AGY_ADMIN_TOKENS) for /v1/admin/*. */
+  adminTokens: string[];
   agyBin: string;
   defaultModel: string | undefined;
   allowedModels: string[];
@@ -166,7 +166,7 @@ export function createRedactor(cfg: Config, env: NodeJS.ProcessEnv = process.env
   };
   return new Redactor({
     workspaceDirs: [...new Set([...workspaceRoots(cfg.filesDir, real(cfg.filesDir)), ...workspaceRoots(cfg.workspaceDir, real(cfg.workspaceDir))])],
-    secrets: [...secretsFromEnv(cfg.tokens, env), ...mcpSecrets(cfg.capabilities.mcpServers)],
+    secrets: [...secretsFromEnv([...cfg.tokens, ...cfg.adminTokens], env), ...mcpSecrets(cfg.capabilities.mcpServers)],
     hosts: defaultHosts(cfg.redactHosts),
     extraPatterns: cfg.redactExtraPatterns,
   });
@@ -216,6 +216,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error(`${weak.length} token(s) in AGY_GATEWAY_TOKENS are shorter than 32 characters`);
   }
 
+  const adminTokens = parseTokens(readSecretEnv(env, 'AGY_ADMIN_TOKENS'));
+  const weakAdmin = adminTokens.filter((t) => t.length < 32);
+  if (weakAdmin.length > 0) {
+    throw new Error(`${weakAdmin.length} token(s) in AGY_ADMIN_TOKENS are shorter than 32 characters`);
+  }
+
   const tierModels: Record<string, string> = {};
   for (const pair of list(e.AGY_TIER_MODELS)) {
     const [tier, model] = pair.split('=').map((s) => s.trim());
@@ -229,7 +235,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
 
   const mcpServersJson = readSecretEnv(env, 'AGY_MCP_SERVERS');
-  const zemetiaKey = readSecretEnv(env, 'ZEMETIA_STUDIO_MCP_KEY')?.trim();
   const capabilities: CapabilityConfig = {
     filesApps: parseAppRule(e.AGY_TOOL_FILES_APPS, 'zemetiash'),
     mcpApps: parseAppRule(e.AGY_TOOL_MCP_APPS, 'zemetiash'),
@@ -240,11 +245,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     webTimeoutMs: e.AGY_WEB_TIMEOUT_SEC * 1000,
     webMaxBytes: e.AGY_WEB_MAX_BYTES,
     webBlockHosts: [...list(e.REDACT_HOSTS), ...list(e.AGY_WEB_BLOCK_HOSTS)],
-    mcpServers: parseMcpServers(mcpServersJson, env, {
-      key: zemetiaKey || undefined,
-      url: e.ZEMETIA_STUDIO_MCP_URL,
-      apps: e.ZEMETIA_STUDIO_MCP_APPS,
-    }),
+    mcpServers: parseMcpServers(mcpServersJson, env),
   };
 
   return {
@@ -253,6 +254,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     logLevel: e.LOG_LEVEL,
     tokens,
     tokenNames: entries.map((x) => x.name),
+    adminTokens,
     agyBin: e.AGY_BIN,
     defaultModel: e.AGY_DEFAULT_MODEL || undefined,
     allowedModels: list(e.AGY_ALLOWED_MODELS),

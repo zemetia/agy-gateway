@@ -3,10 +3,12 @@ import { AccountRegistry, defaultExec } from './accounts.js';
 import { acpRunner } from './acp-runner.js';
 import { buildApp } from './app.js';
 import { createRedactor, loadConfig } from './config.js';
+import { McpStore } from './mcp-store.js';
 import { sweepRunTmp } from './proc.js';
 import { spawnRunner } from './runner.js';
 import { SessionManager } from './sessions.js';
 import { Slots } from './slots.js';
+import { FileStore } from './store.js';
 import { TaskManager } from './tasks.js';
 
 async function main() {
@@ -30,9 +32,10 @@ async function main() {
   };
   // One set of concurrency slots for tasks and session turns together.
   const slots = new Slots(cfg.maxConcurrency, cfg.maxConcurrencyPerAccount);
+  const store = new FileStore({ dir: cfg.filesDir, retentionDays: cfg.filesRetentionDays, maxBytesPerApp: cfg.filesMaxBytesPerApp });
+  const mcpStore = new McpStore({ file: path.join(store.metaDir, 'mcp-servers.json'), envServers: cfg.capabilities.mcpServers, redactor });
   // acp (default): permission requests are denied by the gateway. print: `agy -p` in headless auto
   // mode, which may read outside the task workspace without asking (see README).
-  let tasks: TaskManager;
   const runner =
     cfg.taskEngine === 'acp'
       ? acpRunner({
@@ -41,16 +44,17 @@ async function main() {
           stopGraceMs: cfg.stopGraceMs,
           mode: cfg.taskMode,
           capabilities: cfg.capabilities,
+          getMcpServers: () => mcpStore.configs(),
           redactor,
-          onMutate: (a) => tasks.store.forget(a),
+          onMutate: (a) => store.forget(a),
         })
       : spawnRunner(cfg.agyBin, [], cfg.killGraceMs);
-  tasks = new TaskManager(cfg, runner, accounts, log, { slots, redactor });
+  const tasks = new TaskManager(cfg, runner, accounts, log, { slots, redactor, store, mcpStore });
   await tasks.init();
-  const sessions = new SessionManager({ cfg, accounts, redactor, slots, store: tasks.store });
+  const sessions = new SessionManager({ cfg, accounts, redactor, slots, store, mcpStore });
   await sessions.init();
   sessions.start();
-  app = await buildApp({ cfg, tasks, accounts, sessions });
+  app = await buildApp({ cfg, tasks, accounts, sessions, mcpStore });
 
   await tasks.cleanup();
   tasks.startCleanup();

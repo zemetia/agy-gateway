@@ -224,7 +224,7 @@ async function prompt(id, p) {
     return finish('end_turn');
   }
   if (/^ENV_DUMP/m.test(text)) {
-    const keys = Object.keys(process.env).filter((k) => /AGY_GATEWAY|ZEMETIA|MCP|TOKEN|SECRET|KEY/i.test(k));
+    const keys = Object.keys(process.env).filter((k) => /AGY_GATEWAY|AGY_ADMIN|MCP|TOKEN|SECRET|KEY/i.test(k));
     chunk(sessionId, `env keys: ${keys.join(',')}`);
     return finish('end_turn');
   }

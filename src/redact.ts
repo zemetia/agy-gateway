@@ -110,6 +110,18 @@ export class Redactor {
     this.rebuild();
   }
 
+  /** Adds permanent exact-match secret values (e.g. runtime-configured MCP secrets). */
+  addSecrets(values: Iterable<string>): void {
+    let added = false;
+    for (const v of values) {
+      if (v.length >= 8 && !this.fixed.has(v)) {
+        this.fixed.add(v);
+        added = true;
+      }
+    }
+    if (added) this.rebuild();
+  }
+
   /** Replaces the rotating secret values (contents of account token files). */
   setDynamicSecrets(values: Iterable<string>): void {
     const next = new Set([...values].filter((v) => v.length >= 8));

@@ -54,18 +54,18 @@ describe('account token files and child env', () => {
     try {
       Object.assign(process.env, {
         AGY_GATEWAY_TOKENS: TOKEN_A,
+        AGY_ADMIN_TOKENS: TOKEN_A,
         MY_API_KEY: 'k',
         DB_PASSWORD: 'p',
-        ZEMETIA_STUDIO_MCP_KEY: 'zmc_secret_999',
         AGY_MCP_SERVERS: '[{"name":"s","url":"https://x.test","bearerToken":"abc12345"}]',
         AGY_CLI_FORCE_FILE_TOKEN_STORAGE: 'true',
         PATH_EXTRA: 'ok',
       });
       const env = baseChildEnv();
       expect(env.AGY_GATEWAY_TOKENS).toBeUndefined();
+      expect(env.AGY_ADMIN_TOKENS).toBeUndefined();
       expect(env.MY_API_KEY).toBeUndefined();
       expect(env.DB_PASSWORD).toBeUndefined();
-      expect(env.ZEMETIA_STUDIO_MCP_KEY).toBeUndefined();
       expect(env.AGY_MCP_SERVERS).toBeUndefined();
       expect(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('true');
       expect(env.PATH_EXTRA).toBe('ok');

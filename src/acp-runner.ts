@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { AcpError, AcpProcess, type Json } from './acp.js';
-import { resolveAppCapabilities, type CapabilityConfig } from './capabilities.js';
+import { resolveAppCapabilities, type CapabilityConfig, type McpServerConfig } from './capabilities.js';
 import { GatewayMcpServer } from './gw-mcp.js';
 import { WorkspacePolicy } from './permissions.js';
 import type { Redactor } from './redact.js';
@@ -16,6 +16,7 @@ export type AcpRunnerOptions = {
   /** ACP session mode ("default": agy asks before anything risky, and the gateway checks policy). */
   mode: string;
   capabilities?: CapabilityConfig;
+  getMcpServers?: () => McpServerConfig[];
   redactor?: Redactor;
   onMutate?: (app: string) => void;
 };
@@ -32,7 +33,7 @@ export function acpRunner(o: AcpRunnerOptions): Runner {
     if (!t) throw new Error('acpRunner needs the structured task');
     const app = req.app ?? 'local';
     const resolved = o.capabilities
-      ? resolveAppCapabilities(o.capabilities, app)
+      ? resolveAppCapabilities(o.capabilities, app, o.getMcpServers?.())
       : { capabilities: { files: false, mcp: false, web: false, shell: false }, mcpServers: [] };
 
     const gwMcp = new GatewayMcpServer({
