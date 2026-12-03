@@ -4,9 +4,11 @@ import path from 'node:path';
 import { AccountError, type AccountRegistry } from './accounts.js';
 import { AcpError, AcpProcess, type Json } from './acp.js';
 import { artifactUrl, listPublic, publicName } from './artifacts.js';
+import { resolveAppCapabilities, type AcpMcpServer, type AppCapabilities } from './capabilities.js';
 import type { Config } from './config.js';
 import { EventLog, type SessionEvent } from './events.js';
 import { listArtifacts, uniqueName } from './files.js';
+import { GatewayMcpServer } from './gw-mcp.js';
 import type { Redactor, StreamRedactor } from './redact.js';
 import { WorkspacePolicy, type PermissionDecision } from './permissions.js';
 import type { Slots } from './slots.js';
@@ -61,9 +63,8 @@ export type SessionDeps = {
 const RPC_TIMEOUT = 60_000;
 /** Sent once, in the same turn, when agy ends a turn silently after the gateway denied a tool. */
 export const DENIED_RETRY_PROMPT =
-  'The gateway blocked that tool: running commands, web access and installs are not available here, and that will not change. ' +
-  'Do not try another command. Answer my previous message directly now in plain text. ' +
-  'If you need a file from ./in/ or ./library/, read it with your file-read tool.';
+  'The gateway blocked that tool request. Do not retry the blocked action. ' +
+  'Answer my previous message directly now, or use only allowed workspace/tool actions.';
 const SIGN_IN_RE = /auth(?:entication)? required|sign in/i;
 
 /** One conversation: one `agy acp` process, one event log, one workspace. */
@@ -85,6 +86,9 @@ export class Session {
   private closing: Promise<void> | null = null;
   private readonly seen = new Map<string, string>();
   private readonly policy: WorkspacePolicy;
+  private readonly caps: AppCapabilities;
+  private readonly externalMcpServers: AcpMcpServer[];
+  private readonly gwMcp: GatewayMcpServer;
 
   constructor(
     private readonly d: SessionDeps,
@@ -98,8 +102,28 @@ export class Session {
   ) {
     this.dir = store.sessionDir(app, this.id);
     this.events = new EventLog(this.id, d.redactor, d.cfg.eventBufferMax, d.cfg.eventBufferBytes);
-    // Writes inside this session's own in/ and out/ are allowed; everything else is denied.
-    this.policy = new WorkspacePolicy(this.dir, ['in', 'out'], [path.join(this.dir, 'library')]);
+    const resolved = resolveAppCapabilities(d.cfg.capabilities, app);
+    this.caps = resolved.capabilities;
+    this.externalMcpServers = resolved.mcpServers;
+    this.gwMcp = new GatewayMcpServer({
+      root: this.dir,
+      capabilities: { files: this.caps.files, web: this.caps.web },
+      redactor: d.redactor,
+      webTimeoutMs: d.cfg.capabilities.webTimeoutMs,
+      webMaxBytes: d.cfg.capabilities.webMaxBytes,
+      blockedHosts: d.cfg.capabilities.webBlockHosts,
+      onMutate: () => this.store.forget(this.app),
+    });
+    const allowedMcpServers = [
+      ...this.externalMcpServers.map((s) => s.name),
+      ...(this.gwMcp.enabled ? [this.gwMcp.acpConfig().name] : []),
+    ];
+    this.policy = new WorkspacePolicy(this.dir, ['in', 'out'], [path.join(this.dir, 'library')], {
+      capabilities: this.caps,
+      allowedMcpServers,
+      blockedHosts: d.cfg.capabilities.webBlockHosts,
+      shellAllowlist: d.cfg.capabilities.shellAllowlist,
+    });
   }
 
   get outDir(): string {
@@ -140,6 +164,7 @@ export class Session {
 
   async start(): Promise<void> {
     await this.store.prepareRun(this.app, this.dir);
+    if (this.gwMcp.enabled) await this.gwMcp.start();
     await this.connect();
     this.assertOpen();
     this.setState('idle');
@@ -163,11 +188,12 @@ export class Session {
     this.proc = proc;
     try {
       const clientCapabilities = { fs: { readTextFile: false, writeTextFile: false }, terminal: false };
+      const mcpServers = [...this.externalMcpServers, ...(this.gwMcp.enabled ? [this.gwMcp.acpConfig()] : [])];
       await proc.call('initialize', { protocolVersion: 1, clientCapabilities, clientInfo: { name: 'agy-gateway', version: '1' } }, RPC_TIMEOUT);
       if (this.agyId) {
-        await proc.call('session/resume', { sessionId: this.agyId, cwd: this.dir, mcpServers: [] }, RPC_TIMEOUT);
+        await proc.call('session/resume', { sessionId: this.agyId, cwd: this.dir, mcpServers }, RPC_TIMEOUT);
       } else {
-        const r = await proc.call('session/new', { cwd: this.dir, mcpServers: [] }, RPC_TIMEOUT);
+        const r = await proc.call('session/new', { cwd: this.dir, mcpServers }, RPC_TIMEOUT);
         if (typeof r.sessionId !== 'string') throw new AcpError('agy returned no session id');
         this.agyId = r.sessionId;
       }
@@ -374,7 +400,11 @@ export class Session {
   }
 
   private addPrompt(t: Turn, proc: AcpProcess, msg: Pick<Message, 'text' | 'files'>): void {
-    const text = !this.prompted || msg.files.length > 0 ? composePrompt(msg.text, msg.files) : msg.text;
+    const mcpNames = [...this.externalMcpServers.map((s) => s.name), ...(this.gwMcp.enabled ? [this.gwMcp.acpConfig().name] : [])];
+    const text =
+      !this.prompted || msg.files.length > 0
+        ? composePrompt(msg.text, msg.files, { capabilities: this.caps, mcpServers: mcpNames })
+        : msg.text;
     this.prompted = true;
     // A leading slash would run an agy slash command; tasks disable those too.
     const safe = /^\s*\//.test(text) ? `User message:\n${text}` : text;
@@ -469,6 +499,7 @@ export class Session {
     await this.proc?.kill();
     for (let i = 0; i < 250 && this.turn; i++) await new Promise((r) => setTimeout(r, 20));
     await this.proc?.kill();
+    await this.gwMcp.close();
     this.setState('closed', reason);
     this.onClosed();
     if (deleteFiles || reason === 'start_failed') {

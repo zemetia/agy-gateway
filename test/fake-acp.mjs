@@ -76,11 +76,16 @@ async function handle(m) {
     case 'session/new': {
       const sessionId = `fake-${Math.random().toString(16).slice(2)}`;
       cwdOf.set(sessionId, p.cwd);
+      const names = Array.isArray(p.mcpServers) ? p.mcpServers.map((s) => s?.name).filter(Boolean) : [];
+      writeFileSync(path.join(p.cwd, 'mcp-servers.json'), JSON.stringify(names));
       return send({ id: m.id, result: { sessionId } });
     }
-    case 'session/resume':
+    case 'session/resume': {
       cwdOf.set(p.sessionId, p.cwd);
+      const names = Array.isArray(p.mcpServers) ? p.mcpServers.map((s) => s?.name).filter(Boolean) : [];
+      writeFileSync(path.join(p.cwd, 'mcp-resume-servers.json'), JSON.stringify(names));
       return send({ id: m.id, result: {} });
+    }
     case 'session/set_config_option': {
       const allowed = { mode: ['default', 'accept-edits', 'auto', 'plan'], model: ['gemini-4-hydrogen'], thought_level: ['low', 'medium', 'high', 'xhigh'] };
       const v = p.configId === 'model' ? String(p.value).replace(/-(low|medium|high|xhigh)$/, '') : p.value;
@@ -152,6 +157,75 @@ async function prompt(id, p) {
     } else {
       update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'call_w', status: 'failed' });
     }
+    return finish('end_turn');
+  }
+  const del = /^DELETE\s+([^\s]+)/m.exec(text);
+  if (del) {
+    const target = del[1];
+    const call = { toolCallId: 'call_del', title: `Delete ${target}`, kind: 'delete', status: 'pending', locations: [{ path: target }], rawInput: { path: target } };
+    update(sessionId, { sessionUpdate: 'tool_call', ...call });
+    const r = await ask('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: 'call_del', title: call.title },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    chunk(sessionId, `delete outcome: ${r.result?.outcome?.optionId}`);
+    return finish('end_turn');
+  }
+  const mcp = /^MCP_CALL\s+([^\s]+)\s+([^\s]+)/m.exec(text);
+  if (mcp) {
+    const toolName = `mcp_${mcp[1]}_${mcp[2]}`;
+    const call = { toolCallId: 'call_mcp', title: `Run ${toolName}`, name: toolName, kind: 'other', status: 'pending', rawInput: {} };
+    update(sessionId, { sessionUpdate: 'tool_call', ...call });
+    const r = await ask('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: 'call_mcp', title: call.title },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    chunk(sessionId, `mcp outcome: ${r.result?.outcome?.optionId}`);
+    return finish('end_turn');
+  }
+  const ex = /^EXEC\s+(.+)$/m.exec(text);
+  if (ex) {
+    const cmd = ex[1].trim();
+    const call = { toolCallId: 'call_exec', title: `Run ${cmd}`, kind: 'execute', status: 'pending', rawInput: { CommandLine: cmd } };
+    update(sessionId, { sessionUpdate: 'tool_call', ...call });
+    const r = await ask('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: 'call_exec', title: call.title },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    chunk(sessionId, `exec outcome: ${r.result?.outcome?.optionId}`);
+    return finish('end_turn');
+  }
+  const fe = /^FETCH\s+([^\s]+)/m.exec(text);
+  if (fe) {
+    const url = fe[1];
+    const call = { toolCallId: 'call_fetch', title: `Fetch ${url}`, kind: 'fetch', status: 'pending', rawInput: { url } };
+    update(sessionId, { sessionUpdate: 'tool_call', ...call });
+    const r = await ask('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: 'call_fetch', title: call.title },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    chunk(sessionId, `fetch outcome: ${r.result?.outcome?.optionId}`);
+    return finish('end_turn');
+  }
+  if (/^ENV_DUMP/m.test(text)) {
+    const keys = Object.keys(process.env).filter((k) => /AGY_GATEWAY|ZEMETIA|MCP|TOKEN|SECRET|KEY/i.test(k));
+    chunk(sessionId, `env keys: ${keys.join(',')}`);
     return finish('end_turn');
   }
   if (/VERIFY/.test(text)) {

@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { AccountError, type AccountRegistry } from './accounts.js';
+import { resolveAppCapabilities, type AppCapabilities } from './capabilities.js';
 import { createRedactor, type Config } from './config.js';
+import { GATEWAY_MCP_NAME } from './gw-mcp.js';
 import { listPublic, type PublicArtifact } from './artifacts.js';
 import type { Redactor } from './redact.js';
 import type { Runner, RunResult } from './runner.js';
@@ -386,14 +388,23 @@ export class TaskManager {
     rec.startedAt = new Date().toISOString();
     await this.persist(rec);
 
+    const app = rec.app ?? 'local';
+    const resolved = resolveAppCapabilities(this.cfg.capabilities, app);
+    const mcpNames = [
+      ...(resolved.capabilities.files || resolved.capabilities.web ? [GATEWAY_MCP_NAME] : []),
+      ...resolved.mcpServers.map((s) => s.name),
+    ];
+    const promptRules: PromptRules = { capabilities: resolved.capabilities, mcpServers: mcpNames };
+
     const logSnap = await snapshotAgyLogs(this.accounts.homeOf(account)).catch(() => new Map<string, number>());
     let result: RunResult;
     try {
       result = await this.runner({
-        args: this.buildArgs(rec, prompt),
+        args: this.buildArgs(rec, prompt, promptRules),
+        app,
         task: {
           // A leading slash would run an agy slash command (the print engine disables those).
-          prompt: composePrompt(/^\s*\//.test(prompt) ? `User message:\n${prompt}` : prompt, rec.inputs),
+          prompt: composePrompt(/^\s*\//.test(prompt) ? `User message:\n${prompt}` : prompt, rec.inputs, promptRules),
           ...(rec.model ? { model: rec.model } : {}),
           ...(rec.effort ? { effort: rec.effort } : {}),
         },
@@ -462,8 +473,8 @@ ${output.text}`)) {
     }
   }
 
-  private buildArgs(rec: TaskRecord, prompt: string): string[] {
-    const args = ['-p', composePrompt(prompt, rec.inputs), '--output-format', 'json', '--disable-slash-commands'];
+  private buildArgs(rec: TaskRecord, prompt: string, rules: PromptRules = {}): string[] {
+    const args = ['-p', composePrompt(prompt, rec.inputs, rules), '--output-format', 'json', '--disable-slash-commands'];
     if (rec.model) args.push('--model', rec.model);
     if (rec.effort) args.push('--effort', rec.effort);
     if (this.cfg.skipPermissions) args.push('--dangerously-skip-permissions');
@@ -491,8 +502,15 @@ ${output.text}`)) {
   }
 }
 
-/** Wraps the client's prompt with instructions about the task workspace layout. */
-export function composePrompt(prompt: string, inputs: { name: string }[]): string {
+export type PromptRules = {
+  capabilities?: AppCapabilities;
+  mcpServers?: string[];
+};
+
+/** Wraps the client's prompt with instructions about the task workspace layout and enabled tools. */
+export function composePrompt(prompt: string, inputs: { name: string }[], rules: PromptRules = {}): string {
+  const caps = rules.capabilities ?? { files: false, mcp: false, web: false, shell: false };
+  const externalMcp = (rules.mcpServers ?? []).filter((n) => n !== GATEWAY_MCP_NAME);
   const lines = [
     prompt.trim(),
     '',
@@ -501,7 +519,16 @@ export function composePrompt(prompt: string, inputs: { name: string }[]): strin
     inputs.length > 0
       ? `- Inputs (read-only): ${inputs.map((f) => `in/${f.name}`).join(', ')}. Reference files (read-only): ./library/.`
       : '- Inputs are in ./in/, reference files in ./library/ (both read-only).',
-    '- There is no shell: running commands (ls, cat, python, git, curl, …), web access and installs are blocked. Never run a command to look around. Answer the message directly; open a file with your file-read tool only when the message refers to it.',
+    caps.files
+      ? '- File management: you may list, create folders, copy, rename/move, and delete files ONLY inside ./in/ and ./out/ (using file_list, file_mkdir, file_copy, file_move, file_delete). Never modify ./library/ (read-only) or anything outside this run folder.'
+      : '- Deleting/moving files outside or in ./library/ is blocked; write only into ./out/ (or ./in/).',
+    caps.web
+      ? '- Web access: you may fetch public HTTP(S) URLs using web_fetch (prefer web_fetch over curl; internal/private/localhost/Docker-network targets are blocked) and search the web when available.'
+      : '- Web access is blocked.',
+    caps.shell
+      ? '- Shell: only constrained commands (ls, cat, head, tail, grep, wc, and rm/mv/cp/mkdir limited to ./in/ and ./out/) are allowed inside the run folder. Sudo, package installs, piping/chaining, and outside paths are blocked.'
+      : '- There is no shell: running commands (ls, cat, python, git, curl, …) and installs are blocked. Never run a command to look around. Answer the message directly; open a file with your file-read tool only when the message refers to it.',
+    ...(externalMcp.length > 0 ? [`- Configured MCP servers available: ${externalMcp.join(', ')}.`] : []),
     '- Write every result file only into ./out/, never anywhere else. Clear descriptive names: lowercase, hyphens, no spaces, correct extension (e.g. out/sales-summary-2026-11.pdf).',
     '- If you wrote files to ./out/, end your reply with their list.',
   ];

@@ -1,7 +1,10 @@
 import path from 'node:path';
 import { AcpError, AcpProcess, type Json } from './acp.js';
-import type { Runner, RunResult } from './runner.js';
+import { resolveAppCapabilities, type CapabilityConfig } from './capabilities.js';
+import { GatewayMcpServer } from './gw-mcp.js';
 import { WorkspacePolicy } from './permissions.js';
+import type { Redactor } from './redact.js';
+import type { Runner, RunResult } from './runner.js';
 import { findVerificationUrls } from './verification.js';
 
 export type AcpRunnerOptions = {
@@ -10,27 +13,51 @@ export type AcpRunnerOptions = {
   killGraceMs: number;
   /** How long agy gets to honour session/cancel before the tree is killed. */
   stopGraceMs: number;
-  /** ACP session mode ("default": agy asks before anything risky, and the gateway says no). */
+  /** ACP session mode ("default": agy asks before anything risky, and the gateway checks policy). */
   mode: string;
+  capabilities?: CapabilityConfig;
+  redactor?: Redactor;
+  onMutate?: (app: string) => void;
 };
 
 const RPC_TIMEOUT = 60_000;
 
 /**
- * Runs a one-shot task through `agy acp` instead of `agy -p`. The difference that matters: in ACP
- * every permission request comes to the gateway, which denies it. In a live test (agy 1.5.20) a
- * read of a file outside the workspace was asked for and denied here, while `agy -p` read it
- * without asking. The result mimics `agy -p --output-format json` so TaskManager needs no change.
+ * Runs a one-shot task through `agy acp` instead of `agy -p`. In ACP every permission request
+ * comes to the gateway, which enforces per-app capabilities, path confinement, and SSRF guards.
  */
 export function acpRunner(o: AcpRunnerOptions): Runner {
   return async (req) => {
     const t = req.task;
     if (!t) throw new Error('acpRunner needs the structured task');
+    const app = req.app ?? 'local';
+    const resolved = o.capabilities
+      ? resolveAppCapabilities(o.capabilities, app)
+      : { capabilities: { files: false, mcp: false, web: false, shell: false }, mcpServers: [] };
+
+    const gwMcp = new GatewayMcpServer({
+      root: req.cwd,
+      capabilities: { files: resolved.capabilities.files, web: resolved.capabilities.web },
+      redactor: o.redactor,
+      webTimeoutMs: o.capabilities?.webTimeoutMs,
+      webMaxBytes: o.capabilities?.webMaxBytes,
+      blockedHosts: o.capabilities?.webBlockHosts,
+      onMutate: () => o.onMutate?.(app),
+    });
+    if (gwMcp.enabled) await gwMcp.start();
+
+    const mcpServers = [...resolved.mcpServers, ...(gwMcp.enabled ? [gwMcp.acpConfig()] : [])];
+    const allowedMcpServers = mcpServers.map((s) => s.name);
+
     let text = '';
     let denied = 0;
     const links: string[] = [];
-    // Writes inside the task's own in/ and out/ are allowed; everything else is denied.
-    const policy = new WorkspacePolicy(req.cwd, ['in', 'out'], [path.join(req.cwd, 'library')]);
+    const policy = new WorkspacePolicy(req.cwd, ['in', 'out'], [path.join(req.cwd, 'library')], {
+      capabilities: resolved.capabilities,
+      allowedMcpServers,
+      blockedHosts: o.capabilities?.webBlockHosts,
+      shellAllowlist: o.capabilities?.shellAllowlist,
+    });
     const permissions: { kind: string; title: string; decision: 'allowed' | 'denied'; reason: string; paths: string[] }[] = [];
     const proc = new AcpProcess(
       { command: o.command, prefixArgs: o.prefixArgs, cwd: req.cwd, env: req.env, killGraceMs: o.killGraceMs },
@@ -71,7 +98,7 @@ export function acpRunner(o: AcpRunnerOptions): Runner {
     let error: string | null = null;
     try {
       await proc.call('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: 'agy-gateway', version: '1' } }, RPC_TIMEOUT);
-      const s = await proc.call('session/new', { cwd: req.cwd, mcpServers: [] }, RPC_TIMEOUT);
+      const s = await proc.call('session/new', { cwd: req.cwd, mcpServers }, RPC_TIMEOUT);
       if (typeof s.sessionId !== 'string') throw new AcpError('agy returned no session id');
       sessionId = s.sessionId;
       await setOption(proc, sessionId, 'mode', o.mode);
@@ -86,6 +113,7 @@ export function acpRunner(o: AcpRunnerOptions): Runner {
       clearTimeout(killTimer);
       req.signal.removeEventListener('abort', onAbort);
       await proc.kill();
+      await gwMcp.close();
     }
     const stopReason = typeof res?.stopReason === 'string' ? res.stopReason : null;
     const ok = !error && !timedOut && !cancelled && stopReason !== null && stopReason !== 'refusal' && stopReason !== 'cancelled';

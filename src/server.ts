@@ -32,11 +32,20 @@ async function main() {
   const slots = new Slots(cfg.maxConcurrency, cfg.maxConcurrencyPerAccount);
   // acp (default): permission requests are denied by the gateway. print: `agy -p` in headless auto
   // mode, which may read outside the task workspace without asking (see README).
+  let tasks: TaskManager;
   const runner =
     cfg.taskEngine === 'acp'
-      ? acpRunner({ command: cfg.agyBin, killGraceMs: cfg.killGraceMs, stopGraceMs: cfg.stopGraceMs, mode: cfg.taskMode })
+      ? acpRunner({
+          command: cfg.agyBin,
+          killGraceMs: cfg.killGraceMs,
+          stopGraceMs: cfg.stopGraceMs,
+          mode: cfg.taskMode,
+          capabilities: cfg.capabilities,
+          redactor,
+          onMutate: (a) => tasks.store.forget(a),
+        })
       : spawnRunner(cfg.agyBin, [], cfg.killGraceMs);
-  const tasks = new TaskManager(cfg, runner, accounts, log, { slots, redactor });
+  tasks = new TaskManager(cfg, runner, accounts, log, { slots, redactor });
   await tasks.init();
   const sessions = new SessionManager({ cfg, accounts, redactor, slots, store: tasks.store });
   await sessions.init();

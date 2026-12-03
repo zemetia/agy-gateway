@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { mcpSecrets, parseAppRule, parseMcpServers, parseShellAllowlist, type CapabilityConfig } from './capabilities.js';
 import { compileExtraPattern, defaultHosts, Redactor, secretsFromEnv, workspaceRoots } from './redact.js';
 
 const bool = z
@@ -73,6 +74,19 @@ const EnvSchema = z.object({
   ARTIFACT_MAX_BYTES: int(100 * 1024 * 1024, 1),
   ARTIFACT_MAX_TEXT_BYTES: int(20 * 1024 * 1024, 1),
   AGY_LOGIN_TIMEOUT_SEC: int(600, 30),
+
+  // --- Capabilities & MCP (default ON for zemetiash, OFF for others) ---
+  AGY_TOOL_FILES_APPS: z.string().default('zemetiash'),
+  AGY_TOOL_MCP_APPS: z.string().default('zemetiash'),
+  AGY_TOOL_WEB_APPS: z.string().default('zemetiash'),
+  AGY_TOOL_SHELL_APPS: z.string().default('zemetiash'),
+  AGY_SHELL_ALLOWLIST: z.string().default(''),
+  AGY_SHELL_TIMEOUT_SEC: int(30, 1),
+  AGY_WEB_TIMEOUT_SEC: int(20, 1),
+  AGY_WEB_MAX_BYTES: int(2 * 1024 * 1024, 1024),
+  AGY_WEB_BLOCK_HOSTS: z.string().default(''),
+  ZEMETIA_STUDIO_MCP_URL: z.string().url().default('https://studio.zemetia.com/api/mcp'),
+  ZEMETIA_STUDIO_MCP_APPS: z.string().default('zemetiash'),
 });
 
 export type Config = {
@@ -132,6 +146,7 @@ export type Config = {
   artifactMaxBytes: number;
   artifactMaxTextBytes: number;
   loginTimeoutMs: number;
+  capabilities: CapabilityConfig;
 };
 
 const list = (v: string) =>
@@ -151,7 +166,7 @@ export function createRedactor(cfg: Config, env: NodeJS.ProcessEnv = process.env
   };
   return new Redactor({
     workspaceDirs: [...new Set([...workspaceRoots(cfg.filesDir, real(cfg.filesDir)), ...workspaceRoots(cfg.workspaceDir, real(cfg.workspaceDir))])],
-    secrets: secretsFromEnv(cfg.tokens, env),
+    secrets: [...secretsFromEnv(cfg.tokens, env), ...mcpSecrets(cfg.capabilities.mcpServers)],
     hosts: defaultHosts(cfg.redactHosts),
     extraPatterns: cfg.redactExtraPatterns,
   });
@@ -213,6 +228,25 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error('ACCOUNT_SELECTION=default requires DEFAULT_ACCOUNT');
   }
 
+  const mcpServersJson = readSecretEnv(env, 'AGY_MCP_SERVERS');
+  const zemetiaKey = readSecretEnv(env, 'ZEMETIA_STUDIO_MCP_KEY')?.trim();
+  const capabilities: CapabilityConfig = {
+    filesApps: parseAppRule(e.AGY_TOOL_FILES_APPS, 'zemetiash'),
+    mcpApps: parseAppRule(e.AGY_TOOL_MCP_APPS, 'zemetiash'),
+    webApps: parseAppRule(e.AGY_TOOL_WEB_APPS, 'zemetiash'),
+    shellApps: parseAppRule(e.AGY_TOOL_SHELL_APPS, 'zemetiash'),
+    shellAllowlist: parseShellAllowlist(e.AGY_SHELL_ALLOWLIST),
+    shellTimeoutMs: e.AGY_SHELL_TIMEOUT_SEC * 1000,
+    webTimeoutMs: e.AGY_WEB_TIMEOUT_SEC * 1000,
+    webMaxBytes: e.AGY_WEB_MAX_BYTES,
+    webBlockHosts: [...list(e.REDACT_HOSTS), ...list(e.AGY_WEB_BLOCK_HOSTS)],
+    mcpServers: parseMcpServers(mcpServersJson, env, {
+      key: zemetiaKey || undefined,
+      url: e.ZEMETIA_STUDIO_MCP_URL,
+      apps: e.ZEMETIA_STUDIO_MCP_APPS,
+    }),
+  };
+
   return {
     host: e.HOST,
     port: e.PORT,
@@ -270,5 +304,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     artifactMaxBytes: e.ARTIFACT_MAX_BYTES,
     artifactMaxTextBytes: e.ARTIFACT_MAX_TEXT_BYTES,
     loginTimeoutMs: e.AGY_LOGIN_TIMEOUT_SEC * 1000,
+    capabilities,
   };
 }

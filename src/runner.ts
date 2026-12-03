@@ -7,6 +7,8 @@ export type RunRequest = {
   args: string[];
   /** The same request in structured form (ACP engine). */
   task?: { prompt: string; model?: string; effort?: string };
+  /** Calling app name (determines capabilities and MCP servers). */
+  app?: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
