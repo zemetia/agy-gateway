@@ -236,6 +236,7 @@ describe('prompt helpers', () => {
     expect(p.startsWith('hello\n')).toBe(true);
     expect(p).toContain('in/x.pdf');
     expect(p).toContain('./out/');
+    expect(p).toMatch(/There is no shell/);
   });
 
   it('parseAgyJson reads the agy json envelope, tolerating log noise', () => {

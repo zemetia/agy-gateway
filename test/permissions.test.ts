@@ -9,7 +9,7 @@ import { WorkspacePolicy } from '../src/permissions.js';
 import { SessionManager } from '../src/sessions.js';
 import { Slots } from '../src/slots.js';
 import { TaskManager } from '../src/tasks.js';
-import { FAKE_ACP, setupAccounts, tempDir, testConfig, until } from './helpers.js';
+import { FAKE_ACP, setupAccounts, tempDir, testConfig, textOf, until } from './helpers.js';
 
 const ask = (toolCall: Record<string, unknown>) => ({ toolCall: { toolCallId: 'c1', ...toolCall }, options: [] });
 
@@ -122,7 +122,7 @@ describe('file writes through agy acp (mocked)', () => {
     }
   });
 
-  it('session: allowed write -> permission allowed + artifact; denied write with no text -> error tool_denied', async () => {
+  it('session: allowed write -> artifact; denied write -> one "answer directly" follow-up gets an answer; still silent -> tool_denied', async () => {
     const cfg = testConfig(path.join(dir, 'ws'), { ACCOUNTS_DIR: path.join(dir, 'accounts') });
     const { registry } = await setupAccounts(cfg.accountsDir, { main: { loggedIn: true } });
     const mgr = new SessionManager({ cfg, accounts: registry, redactor: createRedactor(cfg), slots: new Slots(4, 2), agy: { command: process.execPath, prefixArgs: [FAKE_ACP] } });
@@ -142,9 +142,15 @@ describe('file writes through agy acp (mocked)', () => {
       const t2 = (await s.send(`WRITE ${path.join(dir, 'accounts', 'main', 'stolen.txt')}`, [], 'queue')).turnId;
       await until(() => done(t2) !== undefined, 10_000);
       expect(ev.find((e) => e.type === 'permission' && e.turnId === t2)?.data).toMatchObject({ decision: 'denied' });
-      expect(ev.find((e) => e.type === 'error' && e.turnId === t2)?.data).toMatchObject({ code: 'tool_denied' });
-      expect(done(t2)!.stopReason).toBe('error');
+      expect(textOf(ev, t2)).toBe('Hello world');
+      expect(ev.find((e) => e.type === 'error' && e.turnId === t2)).toBeUndefined();
+      expect(done(t2)!.stopReason).toBe('end_turn');
       expect(existsSync(path.join(dir, 'accounts', 'main', 'stolen.txt'))).toBe(false);
+
+      const t3 = (await s.send(`STUBBORN WRITE ${path.join(dir, 'accounts', 'main', 'stolen.txt')}`, [], 'queue')).turnId;
+      await until(() => done(t3) !== undefined, 10_000);
+      expect(ev.find((e) => e.type === 'error' && e.turnId === t3)?.data).toMatchObject({ code: 'tool_denied' });
+      expect(done(t3)!.stopReason).toBe('error');
     } finally {
       await mgr.close();
     }

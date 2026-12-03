@@ -15,6 +15,8 @@
 //   WRITE <p>   like agy on Linux: announce an edit of <p> (locations + rawInput), ask permission,
 //               write the file only if allowed; when denied, end the turn with no text at all
 //               (WRITE_TITLE <p>: the same, but the path is only in the title "File <p>")
+//   STUBBORN    in an earlier prompt of this conversation: answer the gateway's "tool blocked"
+//               follow-up with no text either (otherwise that follow-up gets the default reply)
 //   VERIFY      Google's eligibility block: log the full error (with validation_url) to agy's log
 //               file under HOME and answer only "⚠ Verification Required" with end_turn
 //               (VERIFY_NOLINK: the same without a log entry)
@@ -121,6 +123,7 @@ async function prompt(id, p) {
   };
 
   update(sessionId, { sessionUpdate: 'usage_update', used: 0, size: 1 });
+  if (/^The gateway blocked that tool/.test(text) && hist.some((h) => /STUBBORN/.test(h))) return finish('end_turn');
   if (/CRASH/.test(text)) {
     chunk(sessionId, 'about to crash');
     await sleep(50);

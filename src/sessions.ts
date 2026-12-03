@@ -59,6 +59,11 @@ export type SessionDeps = {
 };
 
 const RPC_TIMEOUT = 60_000;
+/** Sent once, in the same turn, when agy ends a turn silently after the gateway denied a tool. */
+export const DENIED_RETRY_PROMPT =
+  'The gateway blocked that tool: running commands, web access and installs are not available here, and that will not change. ' +
+  'Do not try another command. Answer my previous message directly now in plain text. ' +
+  'If you need a file from ./in/ or ./library/, read it with your file-read tool.';
 const SIGN_IN_RE = /auth(?:entication)? required|sign in/i;
 
 /** One conversation: one `agy acp` process, one event log, one workspace. */
@@ -315,11 +320,17 @@ export class Session {
       const proc = blocked ? null : await this.connect();
       if (proc && !t.stop) {
         this.addPrompt(t, proc, t.msg);
-        // The turn lasts until every prompt sent in it has returned.
-        for (let p = first(t.prompts); p; p = first(t.prompts)) {
-          const res = await p.finally(() => t.prompts.delete(p!));
-          if (typeof res.stopReason === 'string') stopReason = redactor.redact(res.stopReason);
-          usage = numbers(res.usage) ?? usage;
+        for (let round = 0; ; round++) {
+          // The turn lasts until every prompt sent in it has returned.
+          for (let p = first(t.prompts); p; p = first(t.prompts)) {
+            const res = await p.finally(() => t.prompts.delete(p!));
+            if (typeof res.stopReason === 'string') stopReason = redactor.redact(res.stopReason);
+            usage = numbers(res.usage) ?? usage;
+          }
+          // agy tried a tool the gateway refuses (usually a shell command to look around) and then
+          // gave up without a word. Tell it once, in the same turn, to answer directly instead.
+          if (round > 0 || t.stop || !t.denied || t.raw.trim() || !proc.alive) break;
+          this.addPrompt(t, proc, { ...t.msg, text: DENIED_RETRY_PROMPT, files: [] });
         }
       }
     } catch (err) {
@@ -362,7 +373,7 @@ export class Session {
     this.pump();
   }
 
-  private addPrompt(t: Turn, proc: AcpProcess, msg: Message): void {
+  private addPrompt(t: Turn, proc: AcpProcess, msg: Pick<Message, 'text' | 'files'>): void {
     const text = !this.prompted || msg.files.length > 0 ? composePrompt(msg.text, msg.files) : msg.text;
     this.prompted = true;
     // A leading slash would run an agy slash command; tasks disable those too.

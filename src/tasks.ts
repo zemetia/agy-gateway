@@ -501,8 +501,9 @@ export function composePrompt(prompt: string, inputs: { name: string }[]): strin
     inputs.length > 0
       ? `- Inputs (read-only): ${inputs.map((f) => `in/${f.name}`).join(', ')}. Reference files (read-only): ./library/.`
       : '- Inputs are in ./in/, reference files in ./library/ (both read-only).',
+    '- There is no shell: running commands (ls, cat, python, git, curl, …), web access and installs are blocked. Never run a command to look around. Answer the message directly; open a file with your file-read tool only when the message refers to it.',
     '- Write every result file only into ./out/, never anywhere else. Clear descriptive names: lowercase, hyphens, no spaces, correct extension (e.g. out/sales-summary-2026-11.pdf).',
-    '- End your reply with the list of files you wrote to ./out/.',
+    '- If you wrote files to ./out/, end your reply with their list.',
   ];
   return lines.join('\n');
 }
