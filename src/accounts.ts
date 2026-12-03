@@ -383,6 +383,22 @@ export class AccountRegistry {
     return had;
   }
 
+  private modelCache: { at: number; models: AgyModel[] } | null = null;
+
+  /**
+   * Models agy offers (`agy models`: "<id> TAB <label>" per line), read with the first usable
+   * account and cached for 10 minutes. Empty when no account can list them.
+   */
+  async models(): Promise<AgyModel[]> {
+    if (this.modelCache && Date.now() - this.modelCache.at < 10 * 60_000) return this.modelCache.models;
+    const a = this.usable()[0];
+    if (!a) return [];
+    const r = await this.opts.exec(['models'], this.envFor(a.id), 60_000);
+    const models = r.code === 0 ? parseModels(r.stdout) : [];
+    if (models.length > 0) this.modelCache = { at: Date.now(), models };
+    return models;
+  }
+
   /** Checks one account with `agy models`; true only when agy lists models for it. */
   async probeOne(id: string): Promise<boolean> {
     const a = this.accounts.get(id);
@@ -482,4 +498,16 @@ async function readMeta(file: string): Promise<{ email: string | null; label: st
   } catch {
     return { email: null, label: null, verification: null };
   }
+}
+
+export type AgyModel = { id: string; label: string };
+
+/** Parses `agy models` output; ignores the "Fetching available models..." line and noise. */
+export function parseModels(stdout: string): AgyModel[] {
+  const out: AgyModel[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = /^([A-Za-z0-9._:-]{1,120})\t(.{1,200})$/.exec(line.trim());
+    if (m) out.push({ id: m[1]!, label: m[2]!.trim() });
+  }
+  return out;
 }

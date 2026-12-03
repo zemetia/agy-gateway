@@ -452,6 +452,13 @@ export async function buildApp({ cfg, tasks, accounts, sessions: given, logins: 
 
     v1.get('/sessions', async (req) => ({ sessions: sessions.list(req.ownerId).map((s) => s.view()) }));
 
+    // Models a caller may pick (agy's list, narrowed by AGY_ALLOWED_MODELS when set).
+    v1.get('/models', async () => {
+      const all = await accounts.models();
+      const models = cfg.allowedModels.length > 0 ? all.filter((m) => cfg.allowedModels.includes(m.id)) : all;
+      return { models, defaultModel: cfg.defaultModel ?? null, tiers: cfg.tierModels };
+    });
+
     v1.get<{ Params: { id: string } }>('/sessions/:id', async (req, reply) => {
       const s = findSession(req);
       if (!s) return notFound(reply);
