@@ -445,7 +445,7 @@ export class Session {
     const mcpNames = [...this.externalMcpServers.map((s) => s.name), ...(this.gwMcp.enabled ? [this.gwMcp.acpConfig().name] : [])];
     const text =
       !this.prompted || msg.files.length > 0
-        ? composePrompt(msg.text, msg.files, { capabilities: this.caps, mcpServers: mcpNames })
+        ? composePrompt(msg.text, msg.files, { capabilities: this.caps, mcpServers: mcpNames, app: this.app })
         : msg.text;
     this.prompted = true;
     // A leading slash would run an agy slash command; tasks disable those too.

@@ -103,6 +103,9 @@ describe('per-app capabilities & MCP config', () => {
     const off = composePrompt('hello', []);
     expect(off).toMatch(/There is no shell/);
     expect(off).toMatch(/Web access is blocked/);
+    expect(off).toContain('NOT enabled');
+    expect(composePrompt('hello', [], { app: 'career' })).toContain('"career"');
+    expect(composePrompt('hello', [], { app: 'career' })).toContain('AGY_TOOL_MCP_MANAGE_APPS');
 
     const on = composePrompt('hello', [], {
       capabilities: { files: true, mcp: true, mcpManage: true, web: true, shell: true },

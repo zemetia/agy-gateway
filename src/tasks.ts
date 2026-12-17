@@ -398,7 +398,7 @@ export class TaskManager {
       ...(resolved.capabilities.files || resolved.capabilities.web || resolved.capabilities.mcp ? [GATEWAY_MCP_NAME] : []),
       ...resolved.mcpServers.map((s) => s.name),
     ];
-    const promptRules: PromptRules = { capabilities: resolved.capabilities, mcpServers: mcpNames };
+    const promptRules: PromptRules = { capabilities: resolved.capabilities, mcpServers: mcpNames, app };
 
     const logSnap = await snapshotAgyLogs(this.accounts.homeOf(account)).catch(() => new Map<string, number>());
     let result: RunResult;
@@ -510,6 +510,8 @@ ${output.text}`)) {
 export type PromptRules = {
   capabilities?: AppCapabilities;
   mcpServers?: string[];
+  /** Calling app name; used to tell the user which env var enables MCP management when it is off. */
+  app?: string;
 };
 
 /** Wraps the client's prompt with instructions about the task workspace layout and enabled tools. */
@@ -525,7 +527,11 @@ export function composePrompt(prompt: string, inputs: { name: string }[], rules:
       '- MCP self-management: you can inspect, test, call, add, update, enable/disable, and remove your app\'s MCP servers using mcp_list, mcp_get, mcp_test, mcp_call, mcp_add, mcp_update, mcp_enable, mcp_disable, and mcp_remove (never edit ~/.gemini/config/mcp_config.json or run `agy mcp` in shell).',
     );
   } else if (caps.mcp) {
-    mcpRules.push('- MCP tools: you can inspect, test, and call configured MCP servers for this app using mcp_list, mcp_get, mcp_test, and mcp_call.');
+    mcpRules.push('- MCP tools: you can inspect, test, and call configured MCP servers for this app using mcp_list, mcp_get, mcp_test, and mcp_call. Adding/removing servers is not enabled for this app (operator: add it to AGY_TOOL_MCP_MANAGE_APPS).');
+  } else {
+    mcpRules.push(
+      `- MCP tools (mcp_list, mcp_add, ...) are NOT enabled for this app${rules.app ? ` ("${rules.app}")` : ''}. If asked to set up an MCP server, tell the user the gateway operator must add the app name to AGY_TOOL_MCP_APPS and AGY_TOOL_MCP_MANAGE_APPS and redeploy; do not try shell or config files.`,
+    );
   }
   const lines = [
     prompt.trim(),
