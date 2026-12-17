@@ -623,5 +623,10 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
     },
   ];
 
-  return [...readTools, ...manageTools];
+  // agy has been observed to hide a tool literally named "mcp_add"; expose the same tool as "mcp_create" too.
+  const addTool = manageTools.find((t) => t.name === 'mcp_add');
+  const aliases: ToolDef[] = addTool
+    ? [{ ...addTool, name: 'mcp_create', description: 'Register a new MCP server for this app (same as mcp_add). Usable right away with mcp_test/mcp_call.' }]
+    : [];
+  return [...readTools, ...manageTools, ...aliases];
 }

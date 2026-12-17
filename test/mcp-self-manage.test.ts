@@ -124,6 +124,7 @@ describe('Agent MCP self-management', () => {
       'mcp_enable',
       'mcp_disable',
       'mcp_remove',
+      'mcp_create',
     ]);
 
     // 1. Add server scoped to zemetiash, secret masked & redacted

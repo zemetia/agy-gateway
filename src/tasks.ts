@@ -524,7 +524,7 @@ export function composePrompt(prompt: string, inputs: { name: string }[], rules:
   }
   if (caps.mcpManage) {
     mcpRules.push(
-      '- MCP self-management: you can inspect, test, call, add, update, enable/disable, and remove your app\'s MCP servers using mcp_list, mcp_get, mcp_test, mcp_call, mcp_add, mcp_update, mcp_enable, mcp_disable, and mcp_remove (never edit ~/.gemini/config/mcp_config.json or run `agy mcp` in shell).',
+      '- MCP self-management: you can inspect, test, call, add, update, enable/disable, and remove your app\'s MCP servers using mcp_list, mcp_get, mcp_test, mcp_call, mcp_add (alias mcp_create), mcp_update, mcp_enable, mcp_disable, and mcp_remove (never edit ~/.gemini/config/mcp_config.json or run `agy mcp` in shell).',
     );
   } else if (caps.mcp) {
     mcpRules.push('- MCP tools: you can inspect, test, and call configured MCP servers for this app using mcp_list, mcp_get, mcp_test, and mcp_call. Adding/removing servers is not enabled for this app (operator: add it to AGY_TOOL_MCP_MANAGE_APPS).');
