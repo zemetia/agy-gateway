@@ -78,8 +78,11 @@ const EnvSchema = z.object({
   // --- Capabilities & MCP (default ON for zemetiash, OFF for others) ---
   AGY_TOOL_FILES_APPS: z.string().default('zemetiash'),
   AGY_TOOL_MCP_APPS: z.string().default('zemetiash'),
+  AGY_TOOL_MCP_MANAGE_APPS: z.string().optional(),
   AGY_TOOL_WEB_APPS: z.string().default('zemetiash'),
   AGY_TOOL_SHELL_APPS: z.string().default('zemetiash'),
+  AGY_MCP_SELF_ALLOW_STDIO: bool.default(false),
+  AGY_MCP_CALL_TIMEOUT_SEC: int(30, 1),
   AGY_SHELL_ALLOWLIST: z.string().default(''),
   AGY_SHELL_TIMEOUT_SEC: int(30, 1),
   AGY_WEB_TIMEOUT_SEC: int(20, 1),
@@ -238,6 +241,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const capabilities: CapabilityConfig = {
     filesApps: parseAppRule(e.AGY_TOOL_FILES_APPS, 'zemetiash'),
     mcpApps: parseAppRule(e.AGY_TOOL_MCP_APPS, 'zemetiash'),
+    mcpManageApps: parseAppRule(e.AGY_TOOL_MCP_MANAGE_APPS, e.AGY_TOOL_MCP_APPS),
     webApps: parseAppRule(e.AGY_TOOL_WEB_APPS, 'zemetiash'),
     shellApps: parseAppRule(e.AGY_TOOL_SHELL_APPS, 'zemetiash'),
     shellAllowlist: parseShellAllowlist(e.AGY_SHELL_ALLOWLIST),
@@ -245,6 +249,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     webTimeoutMs: e.AGY_WEB_TIMEOUT_SEC * 1000,
     webMaxBytes: e.AGY_WEB_MAX_BYTES,
     webBlockHosts: [...list(e.REDACT_HOSTS), ...list(e.AGY_WEB_BLOCK_HOSTS)],
+    mcpSelfAllowStdio: e.AGY_MCP_SELF_ALLOW_STDIO,
+    mcpCallTimeoutMs: e.AGY_MCP_CALL_TIMEOUT_SEC * 1000,
     mcpServers: parseMcpServers(mcpServersJson, env),
   };
 

@@ -38,6 +38,7 @@ let current = null; // { id, sessionId, cancelled, timer, resolve }
 let nextOut = 1000;
 const pending = new Map();
 const cwdOf = new Map();
+const gwOf = new Map();
 
 const send = (m) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...m })}\n`);
 const update = (sessionId, u) => send({ method: 'session/update', params: { sessionId, update: u } });
@@ -77,12 +78,16 @@ async function handle(m) {
       const sessionId = `fake-${Math.random().toString(16).slice(2)}`;
       cwdOf.set(sessionId, p.cwd);
       const names = Array.isArray(p.mcpServers) ? p.mcpServers.map((s) => s?.name).filter(Boolean) : [];
+      const gw = Array.isArray(p.mcpServers) ? p.mcpServers.find((s) => s?.name === 'agygw') : null;
+      if (gw) gwOf.set(sessionId, gw);
       writeFileSync(path.join(p.cwd, 'mcp-servers.json'), JSON.stringify(names));
       return send({ id: m.id, result: { sessionId } });
     }
     case 'session/resume': {
       cwdOf.set(p.sessionId, p.cwd);
       const names = Array.isArray(p.mcpServers) ? p.mcpServers.map((s) => s?.name).filter(Boolean) : [];
+      const gw = Array.isArray(p.mcpServers) ? p.mcpServers.find((s) => s?.name === 'agygw') : null;
+      if (gw) gwOf.set(p.sessionId, gw);
       writeFileSync(path.join(p.cwd, 'mcp-resume-servers.json'), JSON.stringify(names));
       return send({ id: m.id, result: {} });
     }
@@ -189,6 +194,42 @@ async function prompt(id, p) {
       ],
     });
     chunk(sessionId, `mcp outcome: ${r.result?.outcome?.optionId}`);
+    return finish('end_turn');
+  }
+  const gwMatch = /^GW_TOOL\s+([^\s]+)(?:\s+(.+))?$/m.exec(text);
+  if (gwMatch) {
+    const gw = gwOf.get(sessionId);
+    const tName = gwMatch[1];
+    const tArgs = gwMatch[2] ? JSON.parse(gwMatch[2]) : {};
+    const fullName = `mcp_agygw_${tName}`;
+    const call = { toolCallId: 'call_gw', title: `Run ${fullName}`, name: fullName, kind: 'other', status: 'pending', rawInput: tArgs };
+    update(sessionId, { sessionUpdate: 'tool_call', ...call });
+    const perm = await ask('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: 'call_gw', title: call.title },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    if (perm.result?.outcome?.optionId !== 'allow') {
+      chunk(sessionId, `gw denied: ${tName}`);
+      return finish('end_turn');
+    }
+    if (!gw) {
+      chunk(sessionId, 'gw missing');
+      return finish('end_turn');
+    }
+    const headers = { 'content-type': 'application/json' };
+    for (const h of gw.headers ?? []) headers[h.name] = h.value;
+    const resp = await fetch(gw.url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name: tName, arguments: tArgs } }),
+    });
+    const j = await resp.json();
+    const outText = j?.result?.content?.[0]?.text ?? JSON.stringify(j);
+    chunk(sessionId, outText);
     return finish('end_turn');
   }
   const ex = /^EXEC\s+(.+)$/m.exec(text);

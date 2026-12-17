@@ -23,11 +23,11 @@ describe('per-app capabilities & MCP config', () => {
     });
 
     const z = resolveAppCapabilities(cfg.capabilities, 'zemetiash');
-    expect(z.capabilities).toEqual({ files: true, mcp: true, web: true, shell: true });
+    expect(z.capabilities).toEqual({ files: true, mcp: true, mcpManage: true, web: true, shell: true });
     expect(z.mcpServers).toEqual([]);
 
     const w = resolveAppCapabilities(cfg.capabilities, 'wa-bot');
-    expect(w.capabilities).toEqual({ files: false, mcp: false, web: false, shell: false });
+    expect(w.capabilities).toEqual({ files: false, mcp: false, mcpManage: false, web: false, shell: false });
     expect(w.mcpServers).toEqual([]);
 
     // Explicit AGY_MCP_SERVERS + toggle overrides
@@ -43,11 +43,21 @@ describe('per-app capabilities & MCP config', () => {
       WORKSPACE_DIR: path.join(dir, 'ws'),
     });
 
-    expect(resolveAppCapabilities(cfg2.capabilities, 'zemetiash').capabilities).toEqual({ files: false, mcp: true, web: false, shell: false });
+    expect(resolveAppCapabilities(cfg2.capabilities, 'zemetiash').capabilities).toEqual({ files: false, mcp: true, mcpManage: true, web: false, shell: false });
     expect(resolveAppCapabilities(cfg2.capabilities, 'zemetiash').mcpServers).toEqual([]);
     const w2 = resolveAppCapabilities(cfg2.capabilities, 'wa-bot');
-    expect(w2.capabilities).toEqual({ files: true, mcp: true, web: false, shell: false });
+    expect(w2.capabilities).toEqual({ files: true, mcp: true, mcpManage: true, web: false, shell: false });
     expect(w2.mcpServers.map((s) => s.name)).toEqual(['custom-mcp']);
+
+    // AGY_TOOL_MCP_MANAGE_APPS can restrict self-management separately from AGY_TOOL_MCP_APPS
+    const cfgManage = loadConfig({
+      AGY_GATEWAY_TOKENS: `zemetiash:${TOKEN_A},wa-bot:${TOKEN_B}`,
+      AGY_TOOL_MCP_APPS: '*',
+      AGY_TOOL_MCP_MANAGE_APPS: 'zemetiash',
+      WORKSPACE_DIR: path.join(dir, 'ws'),
+    });
+    expect(resolveAppCapabilities(cfgManage.capabilities, 'zemetiash').capabilities.mcpManage).toBe(true);
+    expect(resolveAppCapabilities(cfgManage.capabilities, 'wa-bot').capabilities).toMatchObject({ mcp: true, mcpManage: false });
 
     // AGY_MCP_SERVERS_FILE + bearerTokenFile + ${VAR} interpolation + stdio
     const mcpFile = path.join(dir, 'mcp.json');
@@ -95,12 +105,14 @@ describe('per-app capabilities & MCP config', () => {
     expect(off).toMatch(/Web access is blocked/);
 
     const on = composePrompt('hello', [], {
-      capabilities: { files: true, mcp: true, web: true, shell: true },
+      capabilities: { files: true, mcp: true, mcpManage: true, web: true, shell: true },
       mcpServers: ['agygw', 'custom-mcp'],
     });
     expect(on).toContain('file_delete');
     expect(on).toContain('web_fetch');
     expect(on).toContain('custom-mcp');
+    expect(on).toContain('mcp_add');
+    expect(on).toContain('mcp_list');
     expect(on).not.toContain('agygw');
     expect(on).toContain('constrained commands');
   });
@@ -108,7 +120,7 @@ describe('per-app capabilities & MCP config', () => {
   it('WorkspacePolicy enforces capabilities for delete/move, MCP, web fetch/search, and shell', async () => {
     const root = path.join(dir, 'run');
     const enabled = new WorkspacePolicy(root, ['in', 'out'], [path.join(root, 'library')], {
-      capabilities: { files: true, mcp: true, web: true, shell: true },
+      capabilities: { files: true, mcp: true, mcpManage: true, web: true, shell: true },
       allowedMcpServers: ['agygw', 'custom-mcp'],
       lookup: async () => [{ address: '93.184.216.34', family: 4 }],
     });
@@ -209,5 +221,5 @@ describe('per-app capabilities & MCP config', () => {
       await sessions.close();
       await tasks.close();
     }
-  });
+  }, 45_000);
 });

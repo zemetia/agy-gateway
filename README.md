@@ -274,7 +274,8 @@ Semua variabel beserta default-nya ada di [`.env.example`](.env.example). Yang p
 | `WS_ALLOWED_ORIGINS`, `WS_MAX_MESSAGE_BYTES`, `WS_HEARTBEAT_SEC`, `STREAM_MAX_BUFFERED_BYTES` | –, 256 KB, 30, 4 MB | Origin browser yang boleh, ukuran frame WS maksimal, interval heartbeat, batas backpressure. |
 | `REDACT_EXTRA_PATTERNS`, `REDACT_HOSTS` | – | Pola rahasia tambahan (`prefix[kelas]{min,max}`, dipisah `;`) dan hostname internal tambahan. |
 | `ARTIFACT_MAX_BYTES` / `ARTIFACT_MAX_TEXT_BYTES` | 100 MB / 20 MB | Batas file artifact yang dilayani, dan batas file teks yang masih diredaksi (lebih besar = 413). |
-| `AGY_TOOL_FILES_APPS`, `_MCP_APPS`, `_WEB_APPS`, `_SHELL_APPS` | `zemetiash` | Daftar nama aplikasi (dipisah koma, `*` untuk semua, `none` untuk mati) yang boleh memakai manajemen file (`in/`/`out/`), MCP, web fetch/search, dan shell terbatas. |
+| `AGY_TOOL_FILES_APPS`, `_MCP_APPS`, `_MCP_MANAGE_APPS`, `_WEB_APPS`, `_SHELL_APPS` | `zemetiash` (manage mengikuti `_MCP_APPS`) | Daftar nama aplikasi (dipisah koma, `*` untuk semua, `none` untuk mati) yang boleh memakai manajemen file (`in/`/`out/`), MCP, manajemen MCP mandiri oleh `agy`, web fetch/search, dan shell terbatas. |
+| `AGY_MCP_SELF_ALLOW_STDIO`, `AGY_MCP_CALL_TIMEOUT_SEC` | `false`, `30` | Izinkan `agy` menambah MCP `stdio` secara mandiri (default `false`: hanya `http`/`https` publik berproteksi SSRF), dan timeout tool `mcp_test`/`mcp_call` (detik). |
 | `AGY_SHELL_ALLOWLIST`, `AGY_SHELL_TIMEOUT_SEC` | `ls,cat,…,mkdir,curl,wget`, `30` | Allowlist perintah shell dan timeout per eksekusi (`python`/`node` tidak diizinkan secara default). |
 | `AGY_WEB_TIMEOUT_SEC`, `AGY_WEB_MAX_BYTES`, `AGY_WEB_BLOCK_HOSTS` | `20`, `2 MB`, – | Timeout, batas respons `web_fetch`, dan daftar hostname tambahan yang diblokir SSRF. |
 | `AGY_MCP_SERVERS` / `_FILE` | – (kosong) | JSON array/object server MCP eksternal (`name`, `type` `http`/`stdio`, `url` atau `command`/`args`/`env`, `bearerToken`/`bearerTokenEnv`/`bearerTokenFile`, `headers`, `apps`). Default kosong: gateway tidak membawa MCP eksternal bawaan. |
@@ -428,6 +429,15 @@ Field `POST /v1/admin/mcp-servers` (sama dengan elemen `AGY_MCP_SERVERS`):
 - Untuk `http`: `url` (wajib, `http://` atau `https://`), opsional `headers` (`{"X-Key":"..."}`), serta maksimal satu dari `bearerToken`, `bearerTokenEnv`, `bearerTokenFile`.
 - Untuk `stdio`: `command` (wajib), opsional `args` (`string[]`) dan `env` (`Record<string, string>`).
 - `apps`: daftar aplikasi yang boleh memakainya (misalnya `["zemetiash"]`, `"*"`, atau `"none"`). Default `["*"]` (tetap dibatasi oleh `AGY_TOOL_MCP_APPS`).
+- `enabled`: opsional boolean (default `true`). Server dengan `enabled: false` tetap tersimpan namun tidak dilampirkan ke sesi/task.
+
+### Manajemen MCP mandiri oleh agent `agy`
+
+Ketika aplikasi diizinkan lewat `AGY_TOOL_MCP_APPS` (dan `AGY_TOOL_MCP_MANAGE_APPS`), `agy` tidak lagi perlu membaca/menulis `~/.gemini/config/mcp_config.json` atau menjalankan `agy mcp` di shell (yang diblokir sandbox gateway). Sebagai gantinya, gateway menyediakan tool MCP internal yang aman dan terisolasi per aplikasi:
+
+- **Baca & pakai (`AGY_TOOL_MCP_APPS`)**: `mcp_list`, `mcp_get`, `mcp_test`, `mcp_call` (semua secret disamarkan `[REDACTED]`, hanya server milik/diizinkan untuk aplikasi pemanggil yang terlihat).
+- **Atur konfigurasi (`AGY_TOOL_MCP_MANAGE_APPS`)**: `mcp_add`, `mcp_update`, `mcp_enable`, `mcp_disable`, `mcp_remove`. Server yang ditambah `agy` otomatis terkunci ke `apps: [<app>]`, menolak `bearerTokenEnv`/`bearerTokenFile`/`${VAR}`, memvalidasi URL publik anti-SSRF, dan memblokir `stdio` kecuali `AGY_MCP_SELF_ALLOW_STDIO=true`.
+- **Efek langsung & reload**: pada turn berjalan, `agy` bisa langsung memakai `mcp_test` dan `mcp_call`; pada turn sesi berikutnya (via `session/resume`) maupun task baru, gateway otomatis memperbarui izin `WorkspacePolicy` dan melampirkan MCP server terbaru secara native ke `agy acp`.
 
 ### `GET /health` (tanpa auth)
 

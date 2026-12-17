@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import type { McpStore } from './mcp-store.js';
 import { createRunTmp, killTree, reapTagged, RUN_ENV } from './proc.js';
 
 export type RunRequest = {
@@ -9,6 +10,8 @@ export type RunRequest = {
   task?: { prompt: string; model?: string; effort?: string };
   /** Calling app name (determines capabilities and MCP servers). */
   app?: string;
+  /** Runtime MCP store for this gateway instance (ACP engine). */
+  mcpStore?: McpStore;
   cwd: string;
   env: NodeJS.ProcessEnv;
   timeoutMs: number;

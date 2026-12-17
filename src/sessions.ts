@@ -59,6 +59,8 @@ export type SessionDeps = {
   store?: FileStore;
   /** Runtime MCP server registry (optional). */
   mcpStore?: McpStore;
+  /** Testing only: allow localhost MCP URLs in unit tests when explicitly false. */
+  blockInternal?: boolean;
   /** Command to run instead of cfg.agyBin (tests). */
   agy?: { command: string; prefixArgs: string[] };
 };
@@ -90,7 +92,9 @@ export class Session {
   private readonly seen = new Map<string, string>();
   private readonly policy: WorkspacePolicy;
   private readonly caps: AppCapabilities;
-  private readonly externalMcpServers: AcpMcpServer[];
+  private externalMcpServers: AcpMcpServer[];
+  private attachedMcpFingerprint: string;
+  private mcpDirty = false;
   private readonly gwMcp: GatewayMcpServer;
 
   constructor(
@@ -105,17 +109,30 @@ export class Session {
   ) {
     this.dir = store.sessionDir(app, this.id);
     this.events = new EventLog(this.id, d.redactor, d.cfg.eventBufferMax, d.cfg.eventBufferBytes);
-    const resolved = resolveAppCapabilities(d.cfg.capabilities, app, d.mcpStore?.configs());
+    const resolved = this.resolveMcp();
     this.caps = resolved.capabilities;
     this.externalMcpServers = resolved.mcpServers;
+    this.attachedMcpFingerprint = resolved.fingerprint;
     this.gwMcp = new GatewayMcpServer({
       root: this.dir,
-      capabilities: { files: this.caps.files, web: this.caps.web },
+      app,
+      capabilities: { files: this.caps.files, web: this.caps.web, mcp: this.caps.mcp, mcpManage: this.caps.mcpManage },
+      mcpStore: d.mcpStore,
+      mcpPolicy: {
+        allowStdio: d.cfg.capabilities.mcpSelfAllowStdio,
+        blockedHosts: d.cfg.capabilities.webBlockHosts,
+        blockInternal: d.blockInternal,
+        callTimeoutMs: d.cfg.capabilities.mcpCallTimeoutMs,
+      },
       redactor: d.redactor,
       webTimeoutMs: d.cfg.capabilities.webTimeoutMs,
       webMaxBytes: d.cfg.capabilities.webMaxBytes,
       blockedHosts: d.cfg.capabilities.webBlockHosts,
+      blockInternal: d.blockInternal,
       onMutate: () => this.store.forget(this.app),
+      onMcpMutate: () => {
+        this.mcpDirty = true;
+      },
     });
     const allowedMcpServers = [
       ...this.externalMcpServers.map((s) => s.name),
@@ -127,6 +144,27 @@ export class Session {
       blockedHosts: d.cfg.capabilities.webBlockHosts,
       shellAllowlist: d.cfg.capabilities.shellAllowlist,
     });
+  }
+
+  private resolveMcp(): { capabilities: AppCapabilities; mcpServers: AcpMcpServer[]; fingerprint: string } {
+    const resolved = resolveAppCapabilities(this.d.cfg.capabilities, this.app, this.d.mcpStore?.configs());
+    return { ...resolved, fingerprint: JSON.stringify(resolved.mcpServers) };
+  }
+
+  private async refreshMcpIfNeeded(): Promise<void> {
+    const latest = this.resolveMcp();
+    if (!this.mcpDirty && latest.fingerprint === this.attachedMcpFingerprint) return;
+    this.externalMcpServers = latest.mcpServers;
+    this.attachedMcpFingerprint = latest.fingerprint;
+    this.mcpDirty = false;
+    this.policy.setAllowedMcpServers([
+      ...this.externalMcpServers.map((s) => s.name),
+      ...(this.gwMcp.enabled ? [this.gwMcp.acpConfig().name] : []),
+    ]);
+    if (this.proc?.alive) {
+      await this.proc.kill();
+      this.proc = null;
+    }
   }
 
   get outDir(): string {
@@ -346,6 +384,7 @@ export class Session {
         blocked = true;
         this.events.emit('error', { code: VERIFICATION_CODE, message: known.message }, t.msg.id, { verificationUrl: known.url });
       }
+      if (!blocked && !t.stop) await this.refreshMcpIfNeeded();
       const proc = blocked ? null : await this.connect();
       if (proc && !t.stop) {
         this.addPrompt(t, proc, t.msg);

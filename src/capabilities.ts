@@ -5,6 +5,7 @@ import { DEFAULT_SHELL_ALLOWLIST } from './shell-policy.js';
 export type AppCapabilities = {
   files: boolean;
   mcp: boolean;
+  mcpManage: boolean;
   web: boolean;
   shell: boolean;
 };
@@ -17,11 +18,13 @@ export type AcpMcpServer =
 
 export type McpServerConfig = AcpMcpServer & {
   apps: AppRule;
+  enabled?: boolean;
 };
 
 export type CapabilityConfig = {
   filesApps: AppRule;
   mcpApps: AppRule;
+  mcpManageApps: AppRule;
   webApps: AppRule;
   shellApps: AppRule;
   shellAllowlist: string[];
@@ -29,6 +32,8 @@ export type CapabilityConfig = {
   webTimeoutMs: number;
   webMaxBytes: number;
   webBlockHosts: string[];
+  mcpSelfAllowStdio?: boolean;
+  mcpCallTimeoutMs?: number;
   mcpServers: McpServerConfig[];
 };
 
@@ -66,6 +71,7 @@ export const McpServerInputSchema = z.object({
   args: z.array(z.string()).optional(),
   env: z.record(z.string().min(1), z.string()).optional(),
   apps: z.union([z.string(), z.array(z.string())]).optional(),
+  enabled: z.boolean().default(true),
 });
 
 export type McpServerInput = z.infer<typeof McpServerInputSchema>;
@@ -84,6 +90,7 @@ export function resolveMcpServerInput(s: McpServerInput, env: NodeJS.ProcessEnv 
     throw new Error(`MCP server "${s.name}" may specify at most one of bearerToken, bearerTokenEnv, bearerTokenFile`);
   }
   const apps = parseAppRule(s.apps, '*');
+  const enabled = s.enabled ?? true;
 
   if (s.type === 'http') {
     if (!s.url) throw new Error(`HTTP MCP server "${s.name}" requires "url"`);
@@ -122,7 +129,7 @@ export function resolveMcpServerInput(s: McpServerInput, env: NodeJS.ProcessEnv 
     if (bearer && !headers.some((h) => h.name.toLowerCase() === 'authorization')) {
       headers.push({ name: 'Authorization', value: `Bearer ${bearer}` });
     }
-    return { name: s.name, type: 'http', url: resolvedUrl, headers, apps };
+    return { name: s.name, type: 'http', url: resolvedUrl, headers, apps, enabled };
   }
 
   if (!s.command) throw new Error(`stdio MCP server "${s.name}" requires "command"`);
@@ -130,7 +137,7 @@ export function resolveMcpServerInput(s: McpServerInput, env: NodeJS.ProcessEnv 
     throw new Error(`stdio MCP server "${s.name}" cannot specify HTTP fields (url, headers, bearerToken)`);
   }
   const envList = Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value: interpolate(value, env) }));
-  return { name: s.name, type: 'stdio', command: s.command, args: s.args ?? [], env: envList, apps };
+  return { name: s.name, type: 'stdio', command: s.command, args: s.args ?? [], env: envList, apps, enabled };
 }
 
 export function parseMcpServers(rawJson: string | undefined, env: NodeJS.ProcessEnv): McpServerConfig[] {
@@ -188,16 +195,17 @@ export function resolveAppCapabilities(
 ): { capabilities: AppCapabilities; mcpServers: AcpMcpServer[] } {
   const files = matchesAppRule(caps.filesApps, app);
   const mcp = matchesAppRule(caps.mcpApps, app);
+  const mcpManage = mcp && matchesAppRule(caps.mcpManageApps, app);
   const web = matchesAppRule(caps.webApps, app);
   const shell = matchesAppRule(caps.shellApps, app);
   const pool = mcpServersOverride ?? caps.mcpServers;
   const mcpServers: AcpMcpServer[] = mcp
     ? pool
-        .filter((s) => matchesAppRule(s.apps, app))
-        .map(({ apps: _apps, ...rest }) => rest)
+        .filter((s) => s.enabled !== false && matchesAppRule(s.apps, app))
+        .map(({ apps: _apps, enabled: _enabled, ...rest }) => rest)
     : [];
   return {
-    capabilities: { files, mcp, web, shell },
+    capabilities: { files, mcp, mcpManage, web, shell },
     mcpServers,
   };
 }

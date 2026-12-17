@@ -12,7 +12,8 @@ services:
     env_file:
       - .env
     # Per-app capabilities and MCP vars can live in .env (Dokploy Environment tab) or be passed here:
-    #   AGY_TOOL_FILES_APPS, AGY_TOOL_MCP_APPS, AGY_TOOL_WEB_APPS, AGY_TOOL_SHELL_APPS (default: zemetiash)
+    #   AGY_TOOL_FILES_APPS, AGY_TOOL_MCP_APPS, AGY_TOOL_MCP_MANAGE_APPS, AGY_TOOL_WEB_APPS, AGY_TOOL_SHELL_APPS (default: zemetiash)
+    #   AGY_MCP_SELF_ALLOW_STDIO, AGY_MCP_CALL_TIMEOUT_SEC
     #   AGY_SHELL_ALLOWLIST, AGY_SHELL_TIMEOUT_SEC, AGY_WEB_TIMEOUT_SEC, AGY_WEB_MAX_BYTES, AGY_WEB_BLOCK_HOSTS
     #   AGY_ADMIN_TOKENS, AGY_MCP_SERVERS, AGY_MCP_SERVERS_FILE
     expose:

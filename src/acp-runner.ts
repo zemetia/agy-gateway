@@ -2,6 +2,7 @@ import path from 'node:path';
 import { AcpError, AcpProcess, type Json } from './acp.js';
 import { resolveAppCapabilities, type CapabilityConfig, type McpServerConfig } from './capabilities.js';
 import { GatewayMcpServer } from './gw-mcp.js';
+import type { McpStore } from './mcp-store.js';
 import { WorkspacePolicy } from './permissions.js';
 import type { Redactor } from './redact.js';
 import type { Runner, RunResult } from './runner.js';
@@ -17,7 +18,10 @@ export type AcpRunnerOptions = {
   mode: string;
   capabilities?: CapabilityConfig;
   getMcpServers?: () => McpServerConfig[];
+  mcpStore?: McpStore;
   redactor?: Redactor;
+  /** Testing only: allow localhost MCP URLs in unit tests when explicitly false. */
+  blockInternal?: boolean;
   onMutate?: (app: string) => void;
 };
 
@@ -32,17 +36,32 @@ export function acpRunner(o: AcpRunnerOptions): Runner {
     const t = req.task;
     if (!t) throw new Error('acpRunner needs the structured task');
     const app = req.app ?? 'local';
+    const mcpStore = req.mcpStore ?? o.mcpStore;
     const resolved = o.capabilities
-      ? resolveAppCapabilities(o.capabilities, app, o.getMcpServers?.())
-      : { capabilities: { files: false, mcp: false, web: false, shell: false }, mcpServers: [] };
+      ? resolveAppCapabilities(o.capabilities, app, o.getMcpServers?.() ?? mcpStore?.configs())
+      : { capabilities: { files: false, mcp: false, mcpManage: false, web: false, shell: false }, mcpServers: [] };
 
     const gwMcp = new GatewayMcpServer({
       root: req.cwd,
-      capabilities: { files: resolved.capabilities.files, web: resolved.capabilities.web },
+      app,
+      capabilities: {
+        files: resolved.capabilities.files,
+        web: resolved.capabilities.web,
+        mcp: resolved.capabilities.mcp,
+        mcpManage: resolved.capabilities.mcpManage,
+      },
+      mcpStore,
+      mcpPolicy: {
+        allowStdio: o.capabilities?.mcpSelfAllowStdio,
+        blockedHosts: o.capabilities?.webBlockHosts,
+        blockInternal: o.blockInternal,
+        callTimeoutMs: o.capabilities?.mcpCallTimeoutMs,
+      },
       redactor: o.redactor,
       webTimeoutMs: o.capabilities?.webTimeoutMs,
       webMaxBytes: o.capabilities?.webMaxBytes,
       blockedHosts: o.capabilities?.webBlockHosts,
+      blockInternal: o.blockInternal,
       onMutate: () => o.onMutate?.(app),
     });
     if (gwMcp.enabled) await gwMcp.start();

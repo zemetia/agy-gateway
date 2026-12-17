@@ -33,6 +33,7 @@ export type PolicyOptions = {
 const READ_KINDS = new Set(['read']);
 const EDIT_KINDS = new Set(['edit']);
 const FILE_MANAGE_KINDS = new Set(['delete', 'move']);
+const MCP_PROXY_TOOLS = new Set(['call_mcp_tool', 'list_resources', 'read_resource']);
 const PATH_KEY = /^(?:path|paths|file|files|file_?path|file_?paths|filename|target_?file|absolute_?path|abs_?path|destination|dest|dest_?path|source|source_?path|src|from|to|new_?path|old_?path|uri|directory|dir|target)$/i;
 const TITLE_PATH = /^(?:File|Write|Writing|Edit|Editing|Create|Creating|Update|Updating|Save|Saving|Delete|Deleting)\s+(?:to\s+)?[`"']?([^`"'\n]{1,1024}?)[`"']?$/;
 const MAX_PATHS = 20;
@@ -53,10 +54,17 @@ export class WorkspacePolicy {
     this.caps = {
       files: opts.capabilities?.files ?? false,
       mcp: opts.capabilities?.mcp ?? false,
+      mcpManage: opts.capabilities?.mcpManage ?? false,
       web: opts.capabilities?.web ?? false,
       shell: opts.capabilities?.shell ?? false,
     };
     this.allowedMcpServers = new Set(opts.allowedMcpServers ?? []);
+  }
+
+  /** Updates the set of MCP server names allowed by `decideOther` (used when a session reloads MCP config). */
+  setAllowedMcpServers(names: Iterable<string>): void {
+    this.allowedMcpServers.clear();
+    for (const n of names) this.allowedMcpServers.add(n);
   }
 
   /** Remembers what tool_call / tool_call_update said about each call (kind, name, args, locations, rawInput). */
@@ -104,6 +112,10 @@ export class WorkspacePolicy {
       return { allow: true, kind, reason: 'public HTTP(S) URL allowed', paths: [] };
     }
 
+    if (kind === 'other' || (kind === 'execute' && isMcpCall(merged))) {
+      return this.decideOther(merged);
+    }
+
     if (kind === 'execute') {
       if (!this.caps.shell) return deny('tool kind "execute" is not allowed');
       const cmd = extractCommand(merged);
@@ -119,10 +131,6 @@ export class WorkspacePolicy {
         lookup: this.opts.lookup,
       });
       return { allow: res.allow, kind, reason: res.reason, paths: res.paths ?? [] };
-    }
-
-    if (kind === 'other') {
-      return this.decideOther(merged);
     }
 
     const isRead = READ_KINDS.has(kind);
@@ -178,7 +186,7 @@ export class WorkspacePolicy {
         break;
       }
     }
-    if (!matchedServer && (toolName === 'call_mcp_tool' || toolName === 'list_resources' || toolName === 'read_resource')) {
+    if (!matchedServer && MCP_PROXY_TOOLS.has(toolName)) {
       const serverName = typeof input?.ServerName === 'string' ? input.ServerName : typeof input?.serverName === 'string' ? input.serverName : '';
       if (serverName && this.allowedMcpServers.has(serverName)) matchedServer = serverName;
     }
@@ -186,7 +194,8 @@ export class WorkspacePolicy {
     if (!matchedServer) return deny('tool kind "other" is not allowed');
 
     // Defense-in-depth: pre-check agygw web_fetch URL against SSRF rules at permission time too.
-    if (matchedServer === 'agygw' && (toolName === 'mcp_agygw_web_fetch' || input?.ToolName === 'web_fetch')) {
+    const innerTool = typeof input?.ToolName === 'string' ? input.ToolName : typeof input?.toolName === 'string' ? input.toolName : '';
+    if (matchedServer === 'agygw' && (toolName === 'mcp_agygw_web_fetch' || innerTool === 'web_fetch')) {
       const args = toolName === 'call_mcp_tool' ? asRecord(input?.Arguments) : input;
       const u = typeof args?.url === 'string' ? args.url : '';
       if (u) {
@@ -203,6 +212,13 @@ export class WorkspacePolicy {
 }
 
 const asRecord = (v: unknown): Json | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : null);
+
+function isMcpCall(merged: Json): boolean {
+  const name = typeof merged.name === 'string' ? merged.name : '';
+  if (MCP_PROXY_TOOLS.has(name) || name.startsWith('mcp_')) return true;
+  const title = typeof merged.title === 'string' ? merged.title.trim() : '';
+  return /^Run\s+mcp_[^\s]+$/.test(title);
+}
 
 function extractCommand(call: Json): string | null {
   for (const obj of [asRecord(call.rawInput), asRecord(call.args), call]) {

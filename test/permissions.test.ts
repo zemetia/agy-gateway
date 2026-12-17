@@ -75,6 +75,22 @@ describe('WorkspacePolicy', () => {
     expect((await policy.decide(ask({ kind: 'read', locations: [{ path: 'in/a.png' }] }))).allow).toBe(true);
     expect((await policy.decide(ask({ kind: 'read', locations: [{ path: path.join(outside, 'x') }] }))).allow).toBe(false);
   });
+
+  it('routes agy ACP kind=execute call_mcp_tool / list_resources / read_resource to MCP policy', async () => {
+    const mcpPolicy = new WorkspacePolicy(root, ['in', 'out'], [], {
+      capabilities: { mcp: true, shell: false },
+      allowedMcpServers: ['agygw', 'demo-live'],
+    });
+    expect(
+      (await mcpPolicy.decide(ask({ kind: 'execute', name: 'call_mcp_tool', title: 'MCP Tool mcp_list', rawInput: { ServerName: 'agygw', ToolName: 'mcp_list', Arguments: {} } }))).allow,
+    ).toBe(true);
+    expect(
+      (await mcpPolicy.decide(ask({ kind: 'execute', name: 'call_mcp_tool', title: 'MCP Tool ping_demo', rawInput: { ServerName: 'demo-live', ToolName: 'ping_demo', Arguments: {} } }))).allow,
+    ).toBe(true);
+    expect(
+      (await mcpPolicy.decide(ask({ kind: 'execute', name: 'call_mcp_tool', title: 'MCP Tool evil', rawInput: { ServerName: 'unknown-srv', ToolName: 'evil', Arguments: {} } }))).allow,
+    ).toBe(false);
+  });
 });
 
 describe('file writes through agy acp (mocked)', () => {

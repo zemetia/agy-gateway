@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { copyFile, cp, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import http, { type Server } from 'node:http';
 import path from 'node:path';
+import type { AppMcpPolicy, McpStore } from './mcp-store.js';
 import { isSymlink, resolveReadablePath, resolveWritablePath } from './path-guard.js';
 import type { Redactor } from './redact.js';
 import { ssrfSafeFetch, type LookupFn } from './ssrf.js';
@@ -10,7 +11,10 @@ export const GATEWAY_MCP_NAME = 'agygw';
 
 export type GatewayMcpOptions = {
   root: string;
-  capabilities: { files: boolean; web: boolean };
+  app?: string;
+  capabilities: { files: boolean; web: boolean; mcp?: boolean; mcpManage?: boolean };
+  mcpStore?: McpStore;
+  mcpPolicy?: AppMcpPolicy;
   redactor?: Redactor;
   webTimeoutMs?: number;
   webMaxBytes?: number;
@@ -19,6 +23,7 @@ export type GatewayMcpOptions = {
   /** Testing only: allow localhost targets in unit tests when explicitly false. */
   blockInternal?: boolean;
   onMutate?: () => void;
+  onMcpMutate?: () => void;
 };
 
 type ToolDef = {
@@ -49,6 +54,9 @@ export class GatewayMcpServer {
     if (opts.capabilities.web) {
       const t = webFetchTool(opts);
       this.tools.set(t.name, t);
+    }
+    if (opts.capabilities.mcp && opts.mcpStore) {
+      for (const t of mcpTools(opts, opts.mcpStore)) this.tools.set(t.name, t);
     }
   }
 
@@ -388,4 +396,207 @@ function webFetchTool(opts: GatewayMcpOptions): ToolDef {
       );
     },
   };
+}
+
+function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
+  const app = opts.app ?? 'local';
+  const policy: AppMcpPolicy = {
+    allowStdio: opts.mcpPolicy?.allowStdio,
+    blockedHosts: opts.mcpPolicy?.blockedHosts ?? opts.blockedHosts,
+    lookup: opts.mcpPolicy?.lookup ?? opts.lookup,
+    blockInternal: opts.mcpPolicy?.blockInternal ?? opts.blockInternal,
+    callTimeoutMs: opts.mcpPolicy?.callTimeoutMs,
+  };
+  const mutateMcp = () => opts.onMcpMutate?.();
+
+  const readTools: ToolDef[] = [
+    {
+      name: 'mcp_list',
+      description: 'List all MCP servers configured for this app (including source, enabled status, and masked secrets).',
+      inputSchema: { type: 'object', properties: {} },
+      run: async () => JSON.stringify({ app, servers: store.listForApp(app) }, null, 2),
+    },
+    {
+      name: 'mcp_get',
+      description: 'Get the configuration details of a specific MCP server available to this app (secrets are masked).',
+      inputSchema: {
+        type: 'object',
+        required: ['name'],
+        properties: { name: { type: 'string', description: 'MCP server name.' } },
+      },
+      run: async (args) => {
+        const name = strArg(args, 'name');
+        const server = store.getForApp(app, name);
+        if (!server) throw new Error(`unknown MCP server "${name}"`);
+        return JSON.stringify({ server }, null, 2);
+      },
+    },
+    {
+      name: 'mcp_test',
+      description:
+        'Test an MCP server connection (initialize + tools/list). Pass "name" for a configured server, or inline server fields (url/headers/bearerToken) to probe before saving.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Name of an existing MCP server configured for this app.' },
+          type: { type: 'string', enum: ['http', 'stdio'], description: 'Server type when probing inline.' },
+          url: { type: 'string', description: 'Public http:// or https:// MCP URL for inline probe.' },
+          headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional HTTP headers for inline probe.' },
+          bearerToken: { type: 'string', description: 'Optional raw bearer token (without "Bearer " prefix) for inline probe.' },
+          command: { type: 'string', description: 'stdio command for inline probe (if stdio self-setup is enabled).' },
+          args: { type: 'array', items: { type: 'string' }, description: 'stdio arguments for inline probe.' },
+          env: { type: 'object', additionalProperties: { type: 'string' }, description: 'stdio environment variables for inline probe.' },
+        },
+      },
+      run: async (args) => {
+        const hasInlineFields =
+          args.url !== undefined ||
+          args.headers !== undefined ||
+          args.bearerToken !== undefined ||
+          args.command !== undefined ||
+          args.args !== undefined ||
+          args.env !== undefined ||
+          args.type !== undefined;
+        const target = typeof args.name === 'string' && args.name.trim() && !hasInlineFields ? args.name.trim() : args;
+        const res = await store.testForApp(app, target, policy, Boolean(opts.capabilities.mcpManage));
+        return JSON.stringify(res, null, 2);
+      },
+    },
+    {
+      name: 'mcp_call',
+      description:
+        'Call a tool on an enabled MCP server configured for this app (also lets you use a newly added MCP server immediately in the current turn).',
+      inputSchema: {
+        type: 'object',
+        required: ['server', 'tool'],
+        properties: {
+          server: { type: 'string', description: 'Configured MCP server name (cannot be "agygw").' },
+          tool: { type: 'string', description: 'Tool name exposed by that MCP server.' },
+          arguments: { type: 'object', description: 'Tool arguments object (default {}).' },
+        },
+      },
+      run: async (args) => {
+        const server = strArg(args, 'server');
+        if (server === GATEWAY_MCP_NAME) {
+          throw new Error('cannot call gateway internal server via mcp_call; call its tools directly');
+        }
+        const tool = strArg(args, 'tool');
+        const toolArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments) ? (args.arguments as Record<string, unknown>) : {};
+        const res = await store.callToolForApp(app, server, tool, toolArgs, policy);
+        return JSON.stringify(res, null, 2);
+      },
+    },
+  ];
+
+  if (!opts.capabilities.mcpManage) return readTools;
+
+  const manageTools: ToolDef[] = [
+    {
+      name: 'mcp_add',
+      description:
+        'Add and persist a new runtime MCP server for this app. Takes effect immediately for mcp_test/mcp_call in this turn, and attaches natively on the next turn/task.',
+      inputSchema: {
+        type: 'object',
+        required: ['name'],
+        properties: {
+          name: { type: 'string', description: 'Unique MCP server name matching ^[a-z0-9][a-z0-9_-]{0,48}$ (not "agygw").' },
+          type: { type: 'string', enum: ['http', 'stdio'], description: 'Transport type (default "http").' },
+          url: { type: 'string', description: 'Public http:// or https:// MCP endpoint URL (required for type "http").' },
+          headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional HTTP headers.' },
+          bearerToken: { type: 'string', description: 'Optional raw bearer token (without "Bearer " prefix; gateway adds Authorization: Bearer <token>).' },
+          command: { type: 'string', description: 'Executable for stdio MCP (only when stdio self-setup is enabled).' },
+          args: { type: 'array', items: { type: 'string' }, description: 'Arguments for stdio command.' },
+          env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Environment variables for stdio process.' },
+          enabled: { type: 'boolean', description: 'Whether the server is enabled (default true).' },
+        },
+      },
+      run: async (args) => {
+        const server = await store.addForApp(app, args, policy);
+        mutateMcp();
+        return JSON.stringify(
+          {
+            ok: true,
+            server,
+            note: `Saved MCP server "${server.name}" for app "${app}". You can verify/use it now with mcp_test or mcp_call, and it will attach natively on the next turn or task.`,
+          },
+          null,
+          2,
+        );
+      },
+    },
+    {
+      name: 'mcp_update',
+      description:
+        'Update an existing agent-managed runtime MCP server owned by this app (pass null for headers/bearerToken/args/env to clear them).',
+      inputSchema: {
+        type: 'object',
+        required: ['name'],
+        properties: {
+          name: { type: 'string', description: 'MCP server name to update.' },
+          type: { type: 'string', enum: ['http', 'stdio'], description: 'Optional transport type.' },
+          url: { type: 'string', description: 'Updated public http:// or https:// URL.' },
+          headers: { type: ['object', 'null'], additionalProperties: { type: 'string' }, description: 'Replacement HTTP headers (or null to clear).' },
+          bearerToken: { type: ['string', 'null'], description: 'New raw bearer token (or null to clear).' },
+          command: { type: 'string', description: 'Updated stdio command.' },
+          args: { type: ['array', 'null'], items: { type: 'string' }, description: 'Updated stdio args (or null to clear).' },
+          env: { type: ['object', 'null'], additionalProperties: { type: 'string' }, description: 'Updated stdio env (or null to clear).' },
+          enabled: { type: 'boolean', description: 'Enable or disable this MCP server.' },
+        },
+      },
+      run: async (args) => {
+        const name = strArg(args, 'name');
+        const { name: _n, ...patch } = args;
+        const server = await store.updateForApp(app, name, patch, policy);
+        mutateMcp();
+        return JSON.stringify({ ok: true, server }, null, 2);
+      },
+    },
+    {
+      name: 'mcp_enable',
+      description: 'Enable a previously disabled runtime MCP server owned by this app.',
+      inputSchema: {
+        type: 'object',
+        required: ['name'],
+        properties: { name: { type: 'string', description: 'MCP server name.' } },
+      },
+      run: async (args) => {
+        const name = strArg(args, 'name');
+        const server = await store.setEnabledForApp(app, name, true);
+        mutateMcp();
+        return JSON.stringify({ ok: true, server }, null, 2);
+      },
+    },
+    {
+      name: 'mcp_disable',
+      description: 'Disable a runtime MCP server owned by this app without deleting its configuration.',
+      inputSchema: {
+        type: 'object',
+        required: ['name'],
+        properties: { name: { type: 'string', description: 'MCP server name.' } },
+      },
+      run: async (args) => {
+        const name = strArg(args, 'name');
+        const server = await store.setEnabledForApp(app, name, false);
+        mutateMcp();
+        return JSON.stringify({ ok: true, server }, null, 2);
+      },
+    },
+    {
+      name: 'mcp_remove',
+      description: 'Permanently delete a runtime MCP server owned by this app.',
+      inputSchema: {
+        type: 'object',
+        required: ['name'],
+        properties: { name: { type: 'string', description: 'MCP server name to delete.' } },
+      },
+      run: async (args) => {
+        const name = strArg(args, 'name');
+        await store.removeForApp(app, name);
+        mutateMcp();
+        return JSON.stringify({ ok: true, name, deleted: true }, null, 2);
+      },
+    },
+  ];
+
+  return [...readTools, ...manageTools];
 }

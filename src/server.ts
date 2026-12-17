@@ -45,6 +45,7 @@ async function main() {
           mode: cfg.taskMode,
           capabilities: cfg.capabilities,
           getMcpServers: () => mcpStore.configs(),
+          mcpStore,
           redactor,
           onMutate: (a) => store.forget(a),
         })

@@ -395,7 +395,7 @@ export class TaskManager {
     const app = rec.app ?? 'local';
     const resolved = resolveAppCapabilities(this.cfg.capabilities, app, this.mcpStore.configs());
     const mcpNames = [
-      ...(resolved.capabilities.files || resolved.capabilities.web ? [GATEWAY_MCP_NAME] : []),
+      ...(resolved.capabilities.files || resolved.capabilities.web || resolved.capabilities.mcp ? [GATEWAY_MCP_NAME] : []),
       ...resolved.mcpServers.map((s) => s.name),
     ];
     const promptRules: PromptRules = { capabilities: resolved.capabilities, mcpServers: mcpNames };
@@ -406,6 +406,7 @@ export class TaskManager {
       result = await this.runner({
         args: this.buildArgs(rec, prompt, promptRules),
         app,
+        mcpStore: this.mcpStore,
         task: {
           // A leading slash would run an agy slash command (the print engine disables those).
           prompt: composePrompt(/^\s*\//.test(prompt) ? `User message:\n${prompt}` : prompt, rec.inputs, promptRules),
@@ -513,8 +514,19 @@ export type PromptRules = {
 
 /** Wraps the client's prompt with instructions about the task workspace layout and enabled tools. */
 export function composePrompt(prompt: string, inputs: { name: string }[], rules: PromptRules = {}): string {
-  const caps = rules.capabilities ?? { files: false, mcp: false, web: false, shell: false };
+  const caps = rules.capabilities ?? { files: false, mcp: false, mcpManage: false, web: false, shell: false };
   const externalMcp = (rules.mcpServers ?? []).filter((n) => n !== GATEWAY_MCP_NAME);
+  const mcpRules: string[] = [];
+  if (externalMcp.length > 0) {
+    mcpRules.push(`- Configured MCP servers available: ${externalMcp.join(', ')}.`);
+  }
+  if (caps.mcpManage) {
+    mcpRules.push(
+      '- MCP self-management: you can inspect, test, call, add, update, enable/disable, and remove your app\'s MCP servers using mcp_list, mcp_get, mcp_test, mcp_call, mcp_add, mcp_update, mcp_enable, mcp_disable, and mcp_remove (never edit ~/.gemini/config/mcp_config.json or run `agy mcp` in shell).',
+    );
+  } else if (caps.mcp) {
+    mcpRules.push('- MCP tools: you can inspect, test, and call configured MCP servers for this app using mcp_list, mcp_get, mcp_test, and mcp_call.');
+  }
   const lines = [
     prompt.trim(),
     '',
@@ -532,7 +544,7 @@ export function composePrompt(prompt: string, inputs: { name: string }[], rules:
     caps.shell
       ? '- Shell: only constrained commands (ls, cat, head, tail, grep, wc, and rm/mv/cp/mkdir limited to ./in/ and ./out/) are allowed inside the run folder. Sudo, package installs, piping/chaining, and outside paths are blocked.'
       : '- There is no shell: running commands (ls, cat, python, git, curl, …) and installs are blocked. Never run a command to look around. Answer the message directly; open a file with your file-read tool only when the message refers to it.',
-    ...(externalMcp.length > 0 ? [`- Configured MCP servers available: ${externalMcp.join(', ')}.`] : []),
+    ...mcpRules,
     '- Write every result file only into ./out/, never anywhere else. Clear descriptive names: lowercase, hyphens, no spaces, correct extension (e.g. out/sales-summary-2026-11.pdf).',
     '- If you wrote files to ./out/, end your reply with their list.',
   ];
