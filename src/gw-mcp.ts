@@ -358,7 +358,7 @@ function webFetchTool(opts: GatewayMcpOptions): ToolDef {
       properties: {
         url: { type: 'string', description: 'Public http:// or https:// URL to fetch.' },
         method: { type: 'string', enum: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'], description: 'HTTP method (default GET).' },
-        headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional request headers.' },
+        headers: { type: 'object', description: 'Optional request headers.' },
         body: { type: 'string', description: 'Optional request body for POST/PUT/PATCH/DELETE.' },
       },
     },
@@ -399,7 +399,12 @@ function webFetchTool(opts: GatewayMcpOptions): ToolDef {
 }
 
 /** agy/Gemini drops tools whose schema has array params, so `args` is declared as a JSON string and parsed here. */
-function normalizeArgsField(input: Record<string, unknown>): Record<string, unknown> {
+function normalizeArgsField(original: Record<string, unknown>): Record<string, unknown> {
+  let input = original;
+  if (typeof input.transport === 'string') {
+    const { transport, ...rest } = input;
+    input = input.type === undefined ? { ...rest, type: transport } : rest;
+  }
   const raw = input.args;
   if (typeof raw !== 'string') return input;
   const text = raw.trim();
@@ -457,13 +462,13 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
         type: 'object',
         properties: {
           name: { type: 'string', description: 'Name of an existing MCP server configured for this app.' },
-          type: { type: 'string', enum: ['http', 'stdio'], description: 'Server type when probing inline.' },
+          transport: { type: 'string', description: 'Server transport when probing inline: "http" or "stdio".' },
           url: { type: 'string', description: 'Public http:// or https:// MCP URL for inline probe.' },
-          headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional HTTP headers for inline probe.' },
+          headers: { type: 'object', description: 'Optional HTTP headers for inline probe.' },
           bearerToken: { type: 'string', description: 'Optional raw bearer token (without "Bearer " prefix) for inline probe.' },
           command: { type: 'string', description: 'stdio command for inline probe (if stdio self-setup is enabled).' },
           args: { type: 'string', description: 'stdio arguments for inline probe, as a JSON array string, e.g. ["-y","pkg"].' },
-          env: { type: 'object', additionalProperties: { type: 'string' }, description: 'stdio environment variables for inline probe.' },
+          env: { type: 'object', description: 'stdio environment variables for inline probe.' },
         },
       },
       run: async (args) => {
@@ -474,7 +479,8 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
           args.command !== undefined ||
           args.args !== undefined ||
           args.env !== undefined ||
-          args.type !== undefined;
+          args.type !== undefined ||
+          args.transport !== undefined;
         const target = typeof args.name === 'string' && args.name.trim() && !hasInlineFields ? args.name.trim() : args;
         const res = await store.testForApp(app, normalizeArgsField(target as Record<string, unknown>), policy, Boolean(opts.capabilities.mcpManage));
         return JSON.stringify(res, null, 2);
@@ -518,13 +524,13 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
         required: ['name'],
         properties: {
           name: { type: 'string', description: 'Unique MCP server name matching ^[a-z0-9][a-z0-9_-]{0,48}$ (not "agygw").' },
-          type: { type: 'string', enum: ['http', 'stdio'], description: 'Transport type (default "http").' },
+          transport: { type: 'string', description: 'Transport: "http" (default) or "stdio".' },
           url: { type: 'string', description: 'Public http:// or https:// MCP endpoint URL (required for type "http").' },
-          headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional HTTP headers.' },
+          headers: { type: 'object', description: 'Optional HTTP headers.' },
           bearerToken: { type: 'string', description: 'Optional raw bearer token (without "Bearer " prefix; gateway adds Authorization: Bearer <token>).' },
           command: { type: 'string', description: 'Executable for stdio MCP (only when stdio self-setup is enabled).' },
           args: { type: 'string', description: 'Arguments for stdio command, as a JSON array string, e.g. ["-y","pkg"].' },
-          env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Environment variables for stdio process.' },
+          env: { type: 'object', description: 'Environment variables for stdio process.' },
           enabled: { type: 'boolean', description: 'Whether the server is enabled (default true).' },
         },
       },
@@ -551,7 +557,7 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
         required: ['name'],
         properties: {
           name: { type: 'string', description: 'MCP server name to update.' },
-          type: { type: 'string', enum: ['http', 'stdio'], description: 'Optional transport type.' },
+          transport: { type: 'string', description: 'Optional transport: "http" or "stdio".' },
           url: { type: 'string', description: 'Updated public http:// or https:// URL.' },
           headers: { type: 'object', description: 'Replacement HTTP headers (or null to clear).' },
           bearerToken: { type: 'string', description: 'New raw bearer token (or null to clear).' },
