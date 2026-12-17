@@ -405,6 +405,20 @@ function normalizeArgsField(original: Record<string, unknown>): Record<string, u
     const { transport, ...rest } = input;
     input = input.type === undefined ? { ...rest, type: transport } : rest;
   }
+  if (typeof input.options === 'string' && input.options.trim()) {
+    let extra: unknown;
+    try {
+      extra = JSON.parse(input.options);
+    } catch {
+      throw new Error('options must be a JSON object string');
+    }
+    if (!extra || typeof extra !== 'object' || Array.isArray(extra)) throw new Error('options must be a JSON object string');
+    const { options: _o, ...rest } = input;
+    input = { ...(extra as Record<string, unknown>), ...rest };
+  } else if ('options' in input) {
+    const { options: _o, ...rest } = input;
+    input = rest;
+  }
   const raw = input.args;
   if (typeof raw !== 'string') return input;
   const text = raw.trim();
@@ -464,11 +478,7 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
           name: { type: 'string', description: 'Name of an existing MCP server configured for this app.' },
           transport: { type: 'string', description: 'Server transport when probing inline: "http" or "stdio".' },
           url: { type: 'string', description: 'Public http:// or https:// MCP URL for inline probe.' },
-          headers: { type: 'object', description: 'Optional HTTP headers for inline probe.' },
-          bearerToken: { type: 'string', description: 'Optional raw bearer token (without "Bearer " prefix) for inline probe.' },
-          command: { type: 'string', description: 'stdio command for inline probe (if stdio self-setup is enabled).' },
-          args: { type: 'string', description: 'stdio arguments for inline probe, as a JSON array string, e.g. ["-y","pkg"].' },
-          env: { type: 'object', description: 'stdio environment variables for inline probe.' },
+          options: { type: 'string', description: 'Optional JSON object string with extra fields: headers (object), bearerToken (raw token, no "Bearer " prefix), command, args (string array), env (object)' + '' },
         },
       },
       run: async (args) => {
@@ -480,9 +490,10 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
           args.args !== undefined ||
           args.env !== undefined ||
           args.type !== undefined ||
-          args.transport !== undefined;
+          args.transport !== undefined ||
+          args.options !== undefined;
         const target = typeof args.name === 'string' && args.name.trim() && !hasInlineFields ? args.name.trim() : args;
-        const res = await store.testForApp(app, normalizeArgsField(target as Record<string, unknown>), policy, Boolean(opts.capabilities.mcpManage));
+        const res = await store.testForApp(app, typeof target === 'string' ? target : normalizeArgsField(target), policy, Boolean(opts.capabilities.mcpManage));
         return JSON.stringify(res, null, 2);
       },
     },
@@ -526,12 +537,7 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
           name: { type: 'string', description: 'Unique MCP server name matching ^[a-z0-9][a-z0-9_-]{0,48}$ (not "agygw").' },
           transport: { type: 'string', description: 'Transport: "http" (default) or "stdio".' },
           url: { type: 'string', description: 'Public http:// or https:// MCP endpoint URL (required for type "http").' },
-          headers: { type: 'object', description: 'Optional HTTP headers.' },
-          bearerToken: { type: 'string', description: 'Optional raw bearer token (without "Bearer " prefix; gateway adds Authorization: Bearer <token>).' },
-          command: { type: 'string', description: 'Executable for stdio MCP (only when stdio self-setup is enabled).' },
-          args: { type: 'string', description: 'Arguments for stdio command, as a JSON array string, e.g. ["-y","pkg"].' },
-          env: { type: 'object', description: 'Environment variables for stdio process.' },
-          enabled: { type: 'boolean', description: 'Whether the server is enabled (default true).' },
+          options: { type: 'string', description: 'Optional JSON object string with extra fields: headers (object), bearerToken (raw token, no "Bearer " prefix), command, args (string array), env (object)' + '' },
         },
       },
       run: async (args) => {
@@ -559,12 +565,7 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
           name: { type: 'string', description: 'MCP server name to update.' },
           transport: { type: 'string', description: 'Optional transport: "http" or "stdio".' },
           url: { type: 'string', description: 'Updated public http:// or https:// URL.' },
-          headers: { type: 'object', description: 'Replacement HTTP headers (or null to clear).' },
-          bearerToken: { type: 'string', description: 'New raw bearer token (or null to clear).' },
-          command: { type: 'string', description: 'Updated stdio command.' },
-          args: { type: 'string', description: 'Updated stdio args as a JSON array string (or null to clear).' },
-          env: { type: 'object', description: 'Updated stdio env (or null to clear).' },
-          enabled: { type: 'boolean', description: 'Enable or disable this MCP server.' },
+          options: { type: 'string', description: 'Optional JSON object string with extra fields: headers (object), bearerToken (raw token, no "Bearer " prefix), command, args (string array), env (object)' + '' },
         },
       },
       run: async (args) => {
