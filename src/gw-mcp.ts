@@ -398,6 +398,24 @@ function webFetchTool(opts: GatewayMcpOptions): ToolDef {
   };
 }
 
+/** agy/Gemini drops tools whose schema has array params, so `args` is declared as a JSON string and parsed here. */
+function normalizeArgsField(input: Record<string, unknown>): Record<string, unknown> {
+  const raw = input.args;
+  if (typeof raw !== 'string') return input;
+  const text = raw.trim();
+  if (!text) return { ...input, args: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('args must be a JSON array of strings, e.g. ["-y","pkg"]');
+  }
+  if (!Array.isArray(parsed) || parsed.some((v) => typeof v !== 'string')) {
+    throw new Error('args must be a JSON array of strings, e.g. ["-y","pkg"]');
+  }
+  return { ...input, args: parsed };
+}
+
 function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
   const app = opts.app ?? 'local';
   const policy: AppMcpPolicy = {
@@ -444,7 +462,7 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
           headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional HTTP headers for inline probe.' },
           bearerToken: { type: 'string', description: 'Optional raw bearer token (without "Bearer " prefix) for inline probe.' },
           command: { type: 'string', description: 'stdio command for inline probe (if stdio self-setup is enabled).' },
-          args: { type: 'array', items: { type: 'string' }, description: 'stdio arguments for inline probe.' },
+          args: { type: 'string', description: 'stdio arguments for inline probe, as a JSON array string, e.g. ["-y","pkg"].' },
           env: { type: 'object', additionalProperties: { type: 'string' }, description: 'stdio environment variables for inline probe.' },
         },
       },
@@ -458,7 +476,7 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
           args.env !== undefined ||
           args.type !== undefined;
         const target = typeof args.name === 'string' && args.name.trim() && !hasInlineFields ? args.name.trim() : args;
-        const res = await store.testForApp(app, target, policy, Boolean(opts.capabilities.mcpManage));
+        const res = await store.testForApp(app, normalizeArgsField(target as Record<string, unknown>), policy, Boolean(opts.capabilities.mcpManage));
         return JSON.stringify(res, null, 2);
       },
     },
@@ -505,13 +523,13 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
           headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'Optional HTTP headers.' },
           bearerToken: { type: 'string', description: 'Optional raw bearer token (without "Bearer " prefix; gateway adds Authorization: Bearer <token>).' },
           command: { type: 'string', description: 'Executable for stdio MCP (only when stdio self-setup is enabled).' },
-          args: { type: 'array', items: { type: 'string' }, description: 'Arguments for stdio command.' },
+          args: { type: 'string', description: 'Arguments for stdio command, as a JSON array string, e.g. ["-y","pkg"].' },
           env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Environment variables for stdio process.' },
           enabled: { type: 'boolean', description: 'Whether the server is enabled (default true).' },
         },
       },
       run: async (args) => {
-        const server = await store.addForApp(app, args, policy);
+        const server = await store.addForApp(app, normalizeArgsField(args), policy);
         mutateMcp();
         return JSON.stringify(
           {
@@ -535,18 +553,18 @@ function mcpTools(opts: GatewayMcpOptions, store: McpStore): ToolDef[] {
           name: { type: 'string', description: 'MCP server name to update.' },
           type: { type: 'string', enum: ['http', 'stdio'], description: 'Optional transport type.' },
           url: { type: 'string', description: 'Updated public http:// or https:// URL.' },
-          headers: { type: ['object', 'null'], additionalProperties: { type: 'string' }, description: 'Replacement HTTP headers (or null to clear).' },
-          bearerToken: { type: ['string', 'null'], description: 'New raw bearer token (or null to clear).' },
+          headers: { type: 'object', description: 'Replacement HTTP headers (or null to clear).' },
+          bearerToken: { type: 'string', description: 'New raw bearer token (or null to clear).' },
           command: { type: 'string', description: 'Updated stdio command.' },
-          args: { type: ['array', 'null'], items: { type: 'string' }, description: 'Updated stdio args (or null to clear).' },
-          env: { type: ['object', 'null'], additionalProperties: { type: 'string' }, description: 'Updated stdio env (or null to clear).' },
+          args: { type: 'string', description: 'Updated stdio args as a JSON array string (or null to clear).' },
+          env: { type: 'object', description: 'Updated stdio env (or null to clear).' },
           enabled: { type: 'boolean', description: 'Enable or disable this MCP server.' },
         },
       },
       run: async (args) => {
         const name = strArg(args, 'name');
         const { name: _n, ...patch } = args;
-        const server = await store.updateForApp(app, name, patch, policy);
+        const server = await store.updateForApp(app, name, normalizeArgsField(patch), policy);
         mutateMcp();
         return JSON.stringify({ ok: true, server }, null, 2);
       },
